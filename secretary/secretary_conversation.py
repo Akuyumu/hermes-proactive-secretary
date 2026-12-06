@@ -8,10 +8,12 @@ onboarding mode.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
-import time
 import secrets
+import time
 from types import SimpleNamespace
 from typing import Any, Mapping
 
@@ -34,6 +36,25 @@ _RELEVANT = re.compile(
 _DEICTIC = re.compile(
     r"\b(?:that|those|these|it|the one|the thing|you sent|you prepped|"
     r"you mentioned|earlier|before|add these|send me the)\b", re.IGNORECASE)
+_INTEREST_REPLACEMENTS = (
+    re.compile(r"(?:replace|change|switch) (?:my (?:watch|interest) (?:from|in) |from )?"
+               r"(?P<old>.+?) (?:with|to) (?P<new>.+)", re.IGNORECASE),
+    re.compile(r"(?:watch|follow|track) (?P<new>.+?) instead of (?P<old>.+)", re.IGNORECASE),
+    re.compile(r"(?:i am|i['’]m) interested in (?P<new>.+?),? not (?P<old>.+)", re.IGNORECASE),
+)
+_INTEREST_WITHDRAWAL = re.compile(
+    r"(?:stop (?:watching|following|tracking)(?: for)?"
+    r"|(?:stop|drop|remove|forget) my (?:watch|interest) (?:for|in|on|about)"
+    r"|forget(?: about)?|(?:i am|i['’]m) (?:no longer|not) interested in|"
+    r"i (?:do not|don['’]t) care about|no more (?:alerts|updates) (?:about|on)|"
+    r"i (?:do not|don['’]t) want (?:alerts|updates) (?:about|on)) (?P<goal>.+)",
+    re.IGNORECASE,
+)
+_INTEREST_PIN = re.compile(
+    r"(?:watch|follow|track|keep an eye on|(?:i am|i['’]m) (?:still |again )?interested in) "
+    r"(?P<goal>.+)", re.IGNORECASE,
+)
+_LOG = logging.getLogger(__name__)
 
 
 class ConversationError(ValueError):
@@ -403,6 +424,92 @@ def delivery_continuity_context(
         return None
 
 
+def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is_shared: bool,
+                         parent_session_id: str, session_id: str, turn_id: str) -> None:
+    if parent_session_id or not isinstance(user_message, (str, list)):
+        return
+    if not eligible_human_turn(platform, user_message, chat_type=chat_type, is_shared=is_shared):
+        return
+    text = _text(user_message).strip()
+    if len(text) > 800 or text.endswith("?") or len(text.splitlines()) != 1:
+        return
+    text = " ".join(text.split())
+    text = re.sub(r"^please\s+", "", text.rstrip(".!"), flags=re.IGNORECASE)
+    text = re.sub(r",?\s+please$", "", text, flags=re.IGNORECASE)
+    correction = next((match for pattern in _INTEREST_REPLACEMENTS
+                       if (match := pattern.fullmatch(text))), None)
+    withdrawal = _INTEREST_WITHDRAWAL.fullmatch(text)
+    pin = _INTEREST_PIN.fullmatch(text)
+    if not (correction or withdrawal or pin):
+        return
+
+    # The legacy hook omits chat_type on messaging platforms. Use the host's
+    # bound route where available, without inheriting process-wide env values.
+    platform_key = str(getattr(platform, "value", platform) or "").strip().lower()
+    if platform_key in {"api_server", "webhook", "msgraph_webhook", "kanban"}:
+        return
+    try:
+        from gateway import session_context
+    except ImportError:
+        pass
+    else:
+        origin = getattr(session_context, "bound_turn_origin", lambda: None)()
+        bound = getattr(session_context, "bound_session_env", lambda name: "")
+        if origin or bound("HERMES_CRON_SESSION") == "1":
+            return
+        bound_chat = bound("HERMES_SESSION_CHAT_TYPE")
+        if bound_chat:
+            chat_type = bound_chat
+            actor = bound("HERMES_SESSION_ACTOR_ID")
+            route_user = bound("HERMES_SESSION_USER_ID")
+            if route_user and actor != route_user:
+                return
+    if str(chat_type).lower() not in {"dm", "direct", "private", ""}:
+        return
+    if not chat_type and platform_key not in {"cli", "tui"}:
+        return
+
+    try:
+        from .. import paths
+    except ImportError:  # pragma: no cover - direct module execution
+        import paths  # type: ignore[no-redef]
+    from proactive_pilot.clock import Clock
+    from proactive_pilot.contextsnapshot import context_texts, load_context_snapshot
+    from proactive_pilot.leases import public_lease_text, record_owner_interest
+    from proactive_pilot.state import StateStore
+    from proactive_pilot.watchstore import validate_public_topic
+
+    store = StateStore(paths.state_dir(), Clock())
+    now = store.clock.now()
+    private_context = context_texts(load_context_snapshot(store, now))
+
+    def public_goal(phrase: str) -> str:
+        goal = public_lease_text(phrase.strip(" \"'“”‘’"), private_context=private_context)
+        if re.search(r"[.!?;](?:\s|$)", goal):
+            raise ValueError("expected one public topic")
+        return validate_public_topic(goal)
+
+    prior_goal = correction["old"] if correction else (withdrawal or pin)["goal"]
+    if withdrawal:
+        prior_goal = re.sub(r"\s+anymore$", "", prior_goal, flags=re.IGNORECASE)
+    try:
+        goal = public_goal(prior_goal)
+    except ValueError:
+        return
+    replacement = None
+    if correction:
+        try:
+            replacement = public_goal(correction["new"])
+        except ValueError:
+            pass
+        if replacement and replacement.casefold() == goal.casefold():
+            return
+    turn_key = turn_id or f"{now.isoformat()}|{text}"
+    reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
+    record_owner_interest(store, goal=goal, reference=reference, now=now,
+                          withdraw=bool(correction or withdrawal), replacement=replacement)
+
+
 def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
     service = service or OnboardingService(ctx)
 
@@ -413,6 +520,14 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
         chat_type = str(kwargs.get("chat_type") or "")
         is_shared = bool(kwargs.get("is_shared", False))
         is_first_turn = bool(kwargs.get("is_first_turn", False))
+        try:
+            _owner_interest_turn(
+                platform, user_message, chat_type=chat_type, is_shared=is_shared,
+                parent_session_id=str(kwargs.get("parent_session_id") or ""),
+                session_id=session_id, turn_id=str(kwargs.get("turn_id") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the existing conversation flow
+            _LOG.error("Could not record owner interest (%s)", type(exc).__name__)
         # Always remember an eligible human turn, even when relevance or
         # onboarding context has higher display priority. Consent checks read
         # this trusted turn; they never rely on model reply metadata.

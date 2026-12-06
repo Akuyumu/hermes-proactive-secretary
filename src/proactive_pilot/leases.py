@@ -1,0 +1,417 @@
+"""Durable source leases and goal-only owner pins."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from .discovery_search import prepare_query
+from .publicfeeds import URLRejected, validate_public_url
+from .state import CorruptStateError
+
+LEASE_FILE = "source-leases.json"
+SCHEMA = 1
+MAX_ACTIVE_INFERRED = 12
+MAX_INFERRED_RENEWALS = 4
+EXPIRY_RESERVATION = timedelta(days=3)
+_OWNER_SOURCE = {"kind": "owner_statement", "url": ""}
+_PIN_HORIZON = 30
+_TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}")
+_NON_OBSERVATION_REFS = {"fetch", "http", "transport", "memory", "rationale", "success", "ok"}
+
+
+class LeaseError(ValueError):
+    """Invalid lease operation."""
+
+
+class LeaseConflict(LeaseError):
+    """The document revision changed since the caller read it."""
+
+
+class RenewalNeedsFreshEvidence(LeaseError):
+    """An extension requires a new dated observation."""
+
+
+class OwnerCorrection(LeaseError):
+    """The owner withdrew this goal."""
+
+
+class RenewalBudgetExhausted(LeaseError):
+    def __init__(self, deferred_ids: list[str]):
+        self.deferred_ids = tuple(dict.fromkeys(deferred_ids))
+        super().__init__("renewal budget exhausted: " + ", ".join(self.deferred_ids))
+
+
+@contextmanager
+def _directory(store):
+    fd = os.open(store.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_regular(directory, name, flags):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise CorruptStateError(f"{name}: expected a regular file")
+    return fd
+
+
+@contextmanager
+def _writer(store):
+    with _directory(store) as directory:
+        lock = _open_regular(directory, "source-leases.lock", os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield directory, _read(directory)
+        finally:
+            os.close(lock)
+
+
+def _empty():
+    return {"schema": SCHEMA, "revision": 0, "leases": {},
+            "observations": {}, "withdrawals": {}}
+
+
+def _read(directory):
+    try:
+        fd = _open_regular(directory, LEASE_FILE, os.O_RDONLY)
+    except FileNotFoundError:
+        return _empty()
+    try:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except ValueError as exc:
+        raise CorruptStateError(f"{LEASE_FILE}: invalid JSON") from exc
+    if (not isinstance(data, dict) or data.get("schema") != SCHEMA
+            or type(data.get("revision")) is not int or data["revision"] < 0
+            or any(not isinstance(data.get(key), dict)
+                   for key in ("leases", "observations", "withdrawals"))):
+        raise CorruptStateError(f"{LEASE_FILE}: invalid schema")
+    return data
+
+
+def _commit(directory, data, changed):
+    if not changed:
+        return
+    data["revision"] += 1
+    for record in changed:
+        record["revision"] = data["revision"]
+    temporary = f".tmp-leases-{uuid4().hex}.json"
+    fd = _open_regular(directory, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, LEASE_FILE, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def _check_revision(data, revision):
+    if revision is not None and (type(revision) is not int or revision != data["revision"]):
+        raise LeaseConflict("source lease revision changed")
+
+
+def _timestamp(value):
+    stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+        raise ValueError("a timezone-aware timestamp is required")
+    return stamp.astimezone(timezone.utc)
+
+
+def _now(store, now):
+    return _timestamp(store.clock.now() if now is None else now)
+
+
+def _token(value):
+    if not isinstance(value, str) or not _TOKEN.fullmatch(value):
+        raise LeaseError("expected an opaque reference or class")
+    return value
+
+
+def public_lease_text(text, *, private_context=None):
+    """Use the public query rules and remove any remaining runs of digits."""
+    cleaned = prepare_query(text, purpose="source lease", private_context=private_context)
+    without_numbers = re.sub(r"\d+", " ", cleaned)
+    if without_numbers == cleaned:
+        return cleaned
+    return prepare_query(without_numbers, purpose="source lease", private_context=private_context)
+
+
+def _identity(goal, source):
+    payload = json.dumps([goal.casefold(), source["kind"], source["url"]])
+    return "lease_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
+def _source(value):
+    if not isinstance(value, dict):
+        raise LeaseError("source must have a kind and URL")
+    kind = _token(value.get("kind"))
+    url = value.get("url")
+    if kind == _OWNER_SOURCE["kind"] and url == "":
+        return dict(_OWNER_SOURCE)
+    if kind == _OWNER_SOURCE["kind"] or not isinstance(url, str) or len(url) > 2048:
+        raise LeaseError("invalid source URL")
+    try:
+        # Syntax and private-literal checks only. Fetch-time vetting belongs to collection.
+        parsed = validate_public_url(url, generic_opt_in=True)
+    except URLRejected as exc:
+        raise LeaseError("invalid source URL") from exc
+    return {"kind": kind, "url": parsed.geturl()}
+
+
+def _authority(value):
+    if not isinstance(value, dict):
+        raise LeaseError("authority must have a class and reference")
+    return {key: _token(value.get(key)) for key in ("class", "reference")}
+
+
+def _evidence(value, now):
+    try:
+        if not isinstance(value, dict) or set(value) != {"ref", "at"}:
+            raise ValueError("expected an observation reference and timestamp")
+        ref = _token(value["ref"])
+        if re.split(r"[:_-]", ref, maxsplit=1)[0].casefold() in _NON_OBSERVATION_REFS:
+            raise ValueError("transport and history references are not observations")
+        at = _timestamp(value["at"])
+        if at > now:
+            raise ValueError("future observation")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RenewalNeedsFreshEvidence("a dated observation reference is required") from exc
+    return {"ref": ref, "at": at.isoformat()}
+
+
+def _active(record, now):
+    return record["status"] == "active" and (
+        record["origin"] == "owner" or _timestamp(record["deadline"]) > now)
+
+
+def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now):
+    lease_id = _identity(goal, source)
+    prior = data["leases"].get(lease_id)
+    if action == "lapse":
+        if prior is None:
+            raise LeaseError("lease does not exist")
+        if prior["origin"] == "owner":
+            raise LeaseError("only explicit owner controls can lapse a pin")
+        if prior["status"] == "lapsed":
+            return prior
+        return {**prior, "status": "lapsed", "judgement": judgement}
+    if action not in {"grant", "renew", "revive"}:
+        raise LeaseError("unknown lease action")
+    if goal.casefold() in data["withdrawals"]:
+        raise OwnerCorrection("owner_correction")
+    evidence = _evidence(evidence, now)
+    authority = _authority(authority)
+    origin = "owner" if source == _OWNER_SOURCE else "inferred"
+    if origin == "owner" and authority["class"] != "owner":
+        raise LeaseError("a pin requires owner authority")
+    seen_at = data["observations"].get(lease_id, {}).get(evidence["ref"])
+    if seen_at == evidence["at"]:
+        return prior
+    if seen_at is not None:
+        raise RenewalNeedsFreshEvidence("observation reference already used")
+    if action == "grant" and prior is not None:
+        raise LeaseError("lease already exists")
+    if action != "grant":
+        if prior is None:
+            raise LeaseError("lease does not exist")
+        observed_at = _timestamp(evidence["at"])
+        renewed_at = _timestamp(prior["renewed_at"])
+        # An explicit new owner turn can restore a pin at the same clock tick.
+        same_tick_pin = origin == "owner" and action == "revive" and observed_at == renewed_at
+        if observed_at <= renewed_at and not same_tick_pin:
+            raise RenewalNeedsFreshEvidence("observation must be newer than the last renewal")
+        if (action == "renew") != _active(prior, now):
+            raise LeaseError("renew requires an active lease and revive requires a lapsed lease")
+    if type(horizon_days) is not int or horizon_days <= 0:
+        raise LeaseError("horizon_days must be a positive integer")
+    deadline = now + timedelta(days=horizon_days)
+    if (action == "renew" and origin == "inferred"
+            and deadline <= _timestamp(prior["deadline"])):
+        raise LeaseError("renewal must extend the deadline")
+    if origin == "inferred" and action != "renew" and sum(
+            record["origin"] == "inferred" and _active(record, now)
+            for record in data["leases"].values()) >= MAX_ACTIVE_INFERRED:
+        raise LeaseError("active inferred lease cap reached")
+    return {
+        "id": lease_id, "goal": prior["goal"] if prior else goal, "source": source,
+        "origin": origin, "authority": authority, "evidence": evidence,
+        "granted_at": prior["granted_at"] if prior else now.isoformat(),
+        "renewed_at": now.isoformat(), "deadline": deadline.isoformat(),
+        "judgement": judgement, "status": "active",
+    }
+
+
+def _record(data, record):
+    data["leases"][record["id"]] = record
+    evidence = record["evidence"]
+    data["observations"].setdefault(record["id"], {})[evidence["ref"]] = evidence["at"]
+
+
+def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_days, now=None,
+                 revision=None, judgement="source observation", private_context=None) -> dict:
+    """Mutate one lease. Pass the document revision from lease_state for CAS.
+
+    A renewal of an expired lease is an explicit revive. Use renew_for_wake
+    when evaluating multiple renewal candidates in the same wake.
+    """
+    now = _now(store, now)
+    with _writer(store) as (directory, data):
+        _check_revision(data, revision)
+        goal = public_lease_text(goal, private_context=private_context)
+        source = _source(source)
+        record = _transition(
+            data, action=action, goal=goal, source=source, evidence=evidence,
+            authority=authority, horizon_days=horizon_days, now=now,
+            judgement=public_lease_text(judgement, private_context=private_context),
+        )
+        if record is not data["leases"].get(record["id"]):
+            _record(data, record)
+            _commit(directory, data, [record])
+        return record
+
+
+def renew_for_wake(store, requests, *, revision=None, now=None, private_context=None) -> list[dict]:
+    """Apply one wake's renew/revive requests, prioritising impending expiries.
+
+    Each request has the same lease fields as upsert_lease. When the budget
+    runs out the admitted changes are committed before reporting deferred IDs.
+    """
+    now = _now(store, now)
+    with _writer(store) as (directory, data):
+        _check_revision(data, revision)
+        candidates = []
+        for request in requests:
+            goal = public_lease_text(request["goal"], private_context=private_context)
+            source = _source(request["source"])
+            lease_id = _identity(goal, source)
+            prior = data["leases"].get(lease_id)
+            if prior is None or request["action"] not in {"renew", "revive"}:
+                raise LeaseError("a wake requires renew or revive for an existing lease")
+            deadline = _timestamp(prior["deadline"])
+            urgent = (prior["origin"] == "inferred" and _active(prior, now)
+                      and deadline <= now + EXPIRY_RESERVATION)
+            candidates.append((not urgent, deadline if urgent else now, goal, source, request))
+        candidates.sort(key=lambda candidate: candidate[:2])
+        changed, deferred = [], []
+        inferred_renewals = 0
+        for _, _, goal, source, request in candidates:
+            prior = data["leases"][_identity(goal, source)]
+            record = _transition(
+                data, action=request["action"], goal=goal, source=source, now=now,
+                evidence=request["evidence"], authority=request["authority"],
+                horizon_days=request["horizon_days"], judgement=public_lease_text(
+                    request.get("judgement", "source observation"), private_context=private_context),
+            )
+            if record is prior:
+                continue
+            if record["origin"] == "inferred":
+                if inferred_renewals == MAX_INFERRED_RENEWALS:
+                    deferred.append(record["id"])
+                    continue
+                inferred_renewals += 1
+            _record(data, record)
+            changed.append(record)
+        _commit(directory, data, changed)
+        if deferred:
+            raise RenewalBudgetExhausted(deferred)
+        return changed
+
+
+def sweep_expired(store, *, now=None) -> list[dict]:
+    """Mark expired inferred leases as lapsed and preserve their history."""
+    now = _now(store, now)
+    with _writer(store) as (directory, data):
+        changed = []
+        for record in data["leases"].values():
+            if record["status"] == "active" and not _active(record, now):
+                record["status"] = "lapsed"
+                changed.append(record)
+        _commit(directory, data, changed)
+        return changed
+
+
+def lease_state(store, *, now=None) -> dict:
+    """Read effective statuses, including unswept expiry, without writing."""
+    now = _now(store, now)
+    try:
+        with _directory(store) as directory:
+            data = _read(directory)
+    except FileNotFoundError:
+        data = _empty()
+    counts = {"active": 0, "lapsed": 0, "pinned": 0}
+    for record in data["leases"].values():
+        active = _active(record, now)
+        record["status"] = "active" if active else "lapsed"
+        counts[record["status"]] += 1
+        counts["pinned"] += active and record["origin"] == "owner"
+    return {"revision": data["revision"], **counts, "leases": data["leases"]}
+
+
+def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,
+                          now=None) -> list[dict]:
+    """Apply an explicit owner statement or correction to its named goal.
+
+    Only the foreground turn hook and typed owner watch controls call this.
+    A correction blocks the old goal and can pin its explicitly named
+    replacement in the same durable write.
+    """
+    now = _now(store, now)
+    goal = public_lease_text(goal)
+    reference = _token(reference)
+    if replacement is not None:
+        replacement = public_lease_text(replacement)
+        if not withdraw or replacement.casefold() == goal.casefold():
+            raise LeaseError("replacement must name a different goal")
+    with _writer(store) as (directory, data):
+        changed = []
+        superseded = []
+        if withdraw:
+            key = goal.casefold()
+            matches = [row for row in data["leases"].values() if row["goal"].casefold() == key]
+            if not matches or key in data["withdrawals"]:
+                return []
+            data["withdrawals"][key] = now.isoformat()
+            for record in matches:
+                record.update(status="lapsed", lapse_reason="owner_correction")
+                if record["origin"] == "owner":
+                    superseded.append(record)
+                changed.append(record)
+            goal = replacement
+        if goal is not None:
+            pin_id = _identity(goal, _OWNER_SOURCE)
+            prior = data["leases"].get(pin_id)
+            withdrawn_at = data["withdrawals"].get(goal.casefold())
+            reaffirmed = withdrawn_at is None or _timestamp(withdrawn_at) <= now
+            if reaffirmed and (prior is None or not _active(prior, now)):
+                data["withdrawals"].pop(goal.casefold(), None)
+                record = _transition(
+                    data, action="revive" if prior else "grant", goal=goal, source=_OWNER_SOURCE,
+                    authority={"class": "owner", "reference": reference},
+                    evidence={"ref": reference, "at": now}, horizon_days=_PIN_HORIZON,
+                    judgement="owner statement", now=now,
+                )
+                if record is not prior:
+                    _record(data, record)
+                    changed.append(record)
+            replacement_pin = data["leases"].get(pin_id)
+            if replacement_pin and _active(replacement_pin, now):
+                for record in superseded:
+                    record["superseded_by"] = pin_id
+        _commit(directory, data, changed)
+        return changed

@@ -1221,6 +1221,7 @@ def status_command(args: argparse.Namespace) -> int:
     onboarding = onboarding or {"status": "not_started", "next_step": "basics"}
     health_incident = projection.get("health_incident")
     prepare_queue = dict(projection.get("prepare_queue") or {"ready": 0, "error": ""})
+    lease_counts = projection.get("source_leases") or secretary_status.lease_counts()
     job_states = dict(projection.get("jobs") or {})
     owned_names = [str(j.get("name") or "") for j in projection.get("owned_jobs") or []
                    if isinstance(j, dict)]
@@ -1270,6 +1271,7 @@ def status_command(args: argparse.Namespace) -> int:
         },
         "health_incident": health_incident.get("incident"),
         "prepare_queue": prepare_queue,
+        "source_leases": lease_counts,
         "counts": {
             "active_reminders": active_reminders,
             "explicit_preferences": len(prefs.get("explicit", [])),
@@ -1304,6 +1306,7 @@ def status_command(args: argparse.Namespace) -> int:
         f"  jobs          : {_jobs_human(payload['jobs'])}",
         f"  last monitoring run: {payload['last_monitoring_run'] or 'never recorded'}",
         f"  active reminders: {active_reminders}",
+        f"  {secretary_status.render_lease_counts(lease_counts)}",
         f"  model route   : strict_active={payload['strict_active']}"
         + (f" blockers={'; '.join(payload['model_blockers'])}" if payload['model_blockers'] else ""),
         f"  model capability: {model_capability.get('status', 'unknown')}"
@@ -1448,7 +1451,8 @@ def doctor_command(args: argparse.Namespace) -> int:
             f"route capability check unavailable ({type(exc).__name__})", critical=False)
     failed = [c for c in checks if c["critical"] and not c["ok"]]
     payload = {"ok": not failed, "checks": checks, "failed": [c["check"] for c in failed],
-               "capabilities": caps, "delivery": delivery_report}
+               "capabilities": caps, "delivery": delivery_report,
+               "source_leases": secretary_status.lease_counts()}
     payload.update(secretary_status.lane_report(
         jobs, portal_schedule=jobs.get("portal_schedule") or "", paused=paused,
         caps=caps, config=config, model_capability=_capability,
@@ -1461,6 +1465,7 @@ def doctor_command(args: argparse.Namespace) -> int:
         f"[{'FAIL' if row['state'] == 'fail' else row['state']}] "
         f"{row['id']}: {row['detail']}" for row in payload["lanes"]
     ]
+    human_checks.append(secretary_status.render_lease_counts(payload["source_leases"]))
     _emit(payload, as_json=as_json, human="\n".join(human_checks))
     return 0 if not failed else 1
 

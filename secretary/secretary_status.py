@@ -11,6 +11,7 @@ argv. Every string is bounded and every list is capped.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 MAX_LIST = 5
@@ -474,6 +475,26 @@ def _health_and_queue() -> tuple[dict[str, Any], dict[str, Any]]:
     return health, queue
 
 
+def lease_counts() -> dict[str, Any]:
+    """Project only counts without creating or changing lease state."""
+    try:
+        from .. import paths
+        from proactive_pilot.clock import Clock
+        from proactive_pilot.leases import lease_state
+
+        state = lease_state(SimpleNamespace(root=paths.state_dir(), clock=Clock()))
+        return {key: state[key] for key in ("active", "lapsed", "pinned")}
+    except Exception as exc:  # noqa: BLE001 - keep status available
+        return {"error": type(exc).__name__}
+
+
+def render_lease_counts(counts: dict[str, Any]) -> str:
+    if "error" in counts:
+        return f"Source leases: unavailable ({counts['error']})"
+    return (f"Source leases: {counts['active']} active, {counts['lapsed']} lapsed, "
+            f"{counts['pinned']} pinned")
+
+
 def _onboarding(ctx: Any, service: Any = None,
                 info: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
@@ -557,6 +578,7 @@ def collect(ctx: Any, service: Any = None, *,
         "portal_schedule": jobs.get("portal_schedule") or "",
         "health_incident": health,
         "prepare_queue": queue,
+        "source_leases": lease_counts(),
     }
 
 
@@ -596,6 +618,8 @@ def render_chat(status: dict[str, Any]) -> str:
          + (f" [{', '.join((queue.get('ids') or [])[:5])}]"
             if queue.get("ids") else "")),
     ]
+    if "source_leases" in status:
+        lines.append(render_lease_counts(status["source_leases"]))
     if onboarding.get("status") == "pending_verification":
         action = (onboarding.get("next_question")
                   or "Run hermes secretary setup --deliver <saved-target> in the "

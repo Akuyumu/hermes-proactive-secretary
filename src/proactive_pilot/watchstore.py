@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sys
 from contextlib import contextmanager
@@ -452,6 +453,25 @@ def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: boo
             return None
         raise WatchError(f"unknown watch action: {name!r}")
 
+    def _persist(data: dict[str, Any], result_watch: Any) -> None:
+        save_watchstore(store, data)
+        if name in {"stop", "forget"}:
+            from .discovery_search import SearchInputError
+            from .leases import LEASE_FILE, record_owner_interest
+
+            try:
+                (Path(store.root) / LEASE_FILE).lstat()
+                record_owner_interest(
+                    store, goal=result_watch["public_topic"],
+                    reference=f"watch:{result_watch['id']}", withdraw=True, now=now,
+                )
+            except (FileNotFoundError, SearchInputError):
+                # An absent lease store or a legacy-only topic needs no update.
+                pass
+            except (OSError, CorruptStateError) as exc:
+                logging.getLogger(__name__).error(
+                    "Watch saved but source leases could not be updated (%s)", type(exc).__name__)
+
     def _retire(action_name: str, result_watch: Any) -> None:
         # A retired watch must not leave stale adaptive evidence/cache behind
         # that a later run could replay. Removal happens only for stop/forget.
@@ -473,12 +493,12 @@ def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: boo
                 raise WatchError("watch store is locked by another writer")
             data = load_watchstore(store, strict=True)
             result = _mutate(data)
-            save_watchstore(store, data)
+            _persist(data, result)
             _retire(name, result)
             return result or data
     data = load_watchstore(store, strict=True)
     result = _mutate(data)
-    save_watchstore(store, data)
+    _persist(data, result)
     _retire(name, result)
     return result or data
 
