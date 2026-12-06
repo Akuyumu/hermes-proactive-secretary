@@ -274,28 +274,35 @@ def pending_context(ctx: Any, service: OnboardingService, *, platform: Any,
     )
 
 
-def _alert_lines(ctx: Any, ref: str = "") -> list[str]:
+def _alert_lines(ctx: Any) -> list[str]:
     try:
         import sys
         from pathlib import Path
         src = str(Path(__file__).resolve().parent.parent / "src")
         if src not in sys.path:
             sys.path.insert(0, src)
-        from proactive_pilot.alertrefs import alert_context
-        return alert_context(getattr(ctx, "state", None), ref=ref, limit=2)
+        from proactive_pilot.alertrefs import MAX_REFS, alert_context
+        return alert_context(getattr(ctx, "state", None), limit=MAX_REFS)
     except Exception:  # noqa: BLE001 - context is optional
         return []
 
 
 def relevance_context(ctx: Any, *, user_message: Any, platform: Any,
                       chat_type: str = "", is_shared: bool = False) -> str | None:
+    context, _ = _relevance_context(ctx, user_message=user_message, platform=platform,
+                                    chat_type=chat_type, is_shared=is_shared)
+    return context
+
+
+def _relevance_context(ctx: Any, *, user_message: Any, platform: Any,
+                       chat_type: str, is_shared: bool) -> tuple[str | None, bool]:
     if not eligible_human_turn(platform, user_message, chat_type=chat_type,
                                is_shared=is_shared):
-        return None
+        return None, False
     text = _text(user_message)
     ref = _REF.search(text)
     if ref is None and not _RELEVANT.search(text):
-        return None
+        return None, False
     lines = [
         "[Proactive Secretary context]",
         "Preserve your ordinary assistant identity and answer the user's message directly.",
@@ -314,14 +321,17 @@ def relevance_context(ctx: Any, *, user_message: Any, platform: Any,
     ref_text = ref.group(0) if ref is not None else ""
     if ref_text:
         lines.append(f"Referenced opaque id: {ref_text}.")
-    alerts = _alert_lines(ctx, ref_text)
+    recent = _alert_lines(ctx)
+    newest_has_said = bool(recent and re.match(r'^\S+ kind=\S+ said="', recent[-1]))
+    alerts = ([line for line in recent if line.partition(" ")[0] == ref_text]
+              if ref_text else recent[-2:])
     if alerts:
         lines.append("Bounded emitted-alert references (emission only; delivery unconfirmed):")
         lines.extend(f"- {line}" for line in alerts)
     elif ref_text:
         lines.append("No matching emitted alert reference was found; ask the user to clarify "
                      "which alert or responsibility they mean before acting.")
-    return "\n".join(lines)
+    return "\n".join(lines), newest_has_said
 
 
 def _append_guidance(context: str, guidance: str | None) -> str:
@@ -337,8 +347,9 @@ def delivery_continuity_context(
     ctx: Any, *, platform: Any, user_message: Any, session_id: str = "",
     task_id: str = "", parent_session_id: str = "", chat_type: str = "",
     is_shared: bool = False, is_first_turn: bool = False,
+    newest_has_said: bool = False,
 ) -> str | None:
-    """Content-free recency hint pointing at the on-demand delivery read surface.
+    """Content-free recency hint with a fallback when notice text is unavailable.
 
     The host exposes no chat id/chat type at this hook and ``Platform.TELEGRAM``
     covers both DM and group. Therefore this line never contains notice text,
@@ -375,13 +386,16 @@ def delivery_continuity_context(
         newest = str(summary.get("newest") or "")
         if count <= 0 or not newest:
             return None
+        recency = (f"Recent proactive notices in this profile: {count} delivered in the "
+                   f"last 24h (newest {newest}).")
+        if newest_has_said:
+            return recency
         try:
             since = (datetime.fromisoformat(newest) - timedelta(days=1)).isoformat()
         except ValueError:
             since = newest
         return (
-            f"Recent proactive notices in this profile: {count} delivered in the "
-            f"last 24h (newest {newest}). If the user refers to something you do "
+            f"{recency} If the user refers to something you do "
             "not remember saying, run: hermes secretary deliveries "
             f"--since {since} --limit 5"
         )
@@ -425,16 +439,17 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
                 chat_type=chat_type, is_shared=is_shared)
         except Exception:  # noqa: BLE001 - optional guidance never breaks a turn
             guidance = None
+        relevant, newest_has_said = _relevance_context(
+            ctx, user_message=user_message, platform=platform,
+            chat_type=chat_type, is_shared=is_shared)
         continuity = delivery_continuity_context(
             ctx, platform=platform, user_message=user_message,
             session_id=session_id, task_id=str(kwargs.get("task_id") or ""),
             parent_session_id=str(kwargs.get("parent_session_id") or ""),
             chat_type=chat_type, is_shared=is_shared,
-            is_first_turn=is_first_turn)
+            is_first_turn=is_first_turn, newest_has_said=newest_has_said)
         if continuity:
             guidance = _append_guidance(guidance or "", continuity)
-        relevant = relevance_context(ctx, user_message=user_message, platform=platform,
-                                     chat_type=chat_type, is_shared=is_shared)
         if relevant is not None:
             return {"context": _append_guidance(relevant, guidance)}
         if responsibility is not None:

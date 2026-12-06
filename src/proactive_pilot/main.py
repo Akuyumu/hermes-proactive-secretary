@@ -1357,6 +1357,9 @@ def _maybe_emit_tentative_notice(args: Any, store: Any, state: dict[str, Any],
     except Exception:  # noqa: BLE001 - malformed/unavailable tentative state is silent
         return None
 
+    text = ("A private tentative portal draft is ready for your review. "
+            "It is an inferred idea, not accepted work. Reference "
+            + public_ref + ". No external action was taken.")
     alert_ref = ""
     try:
         with _tentative.index_lock() as acquired:
@@ -1371,14 +1374,12 @@ def _maybe_emit_tentative_notice(args: Any, store: Any, state: dict[str, Any],
                     destination=(policy.get("deliver_target")
                                  or policy.get("destination") or ""),
                     emitted_at=clock.now().isoformat(),
-                    source_version="tentative")
+                    source_version="tentative",
+                    message=text)
                 if isinstance(record, dict) and record.get("ref"):
                     alert_ref = str(record["ref"])
     except Exception:  # noqa: BLE001 - ref bookkeeping never blocks emission
         alert_ref = ""
-    text = ("A private tentative portal draft is ready for your review. "
-            "It is an inferred idea, not accepted work. Reference "
-            + public_ref + ". No external action was taken.")
     if alert_ref:
         text += f" Reference {alert_ref}."
     stamp = clock.now().isoformat()
@@ -1526,7 +1527,8 @@ def _maybe_emit_ready_notice(args: Any, store: Any, state: dict[str, Any],
                                  "source": "responsibility"}],
                 destination=policy.get("deliver_target") or policy.get("destination") or "",
                 emitted_at=clock.now().isoformat(),
-                source_version=str(notice.get("source_version") or ""))
+                source_version=str(notice.get("source_version") or ""),
+                message=text)
             if isinstance(record, dict) and record.get("ref"):
                 alert_ref = str(record["ref"])
         except Exception:  # noqa: BLE001 - ref bookkeeping never blocks emission
@@ -1592,6 +1594,7 @@ def _remember_emitted_alert(args: Any, decision: dict[str, Any], packet: dict[st
             candidate_refs=candidates,
             destination=policy.get("deliver_target") or policy.get("destination") or "",
             emitted_at=clock.now().isoformat(),
+            message=decision.get("message", ""),
         )
     except Exception:  # noqa: BLE001 - context refs never affect emission
         return

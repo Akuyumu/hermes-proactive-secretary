@@ -1187,7 +1187,7 @@ def _dispatch(store: StateStore, args: Namespace, clock: Clock, now: datetime, *
         save_registry(store, working, now)
         message = combine_messages(plan.messages)
         _emit(message)
-        _remember_reminder_alert(native_ctx, working, plan.emitting, policy, now)
+        _remember_reminder_alert(native_ctx, working, plan.emitting, policy, now, message)
         if plan.emitting:
             finalize_dispatch(working, plan.emitting, now=now)
         prune_registry(working, now)
@@ -1197,7 +1197,7 @@ def _dispatch(store: StateStore, args: Namespace, clock: Clock, now: datetime, *
 
 def _remember_reminder_alert(native_ctx: Any, registry: dict[str, Any],
                              emitting_ids: list[str], policy: dict[str, Any],
-                             now: datetime) -> None:
+                             now: datetime, message: str) -> None:
     """Persist bounded reminder refs for safe mobile follow-up context."""
     facade = getattr(native_ctx, "state", None) if native_ctx is not None else None
     if facade is None or not emitting_ids:
@@ -1215,6 +1215,7 @@ def _remember_reminder_alert(native_ctx: Any, registry: dict[str, Any],
             kind="reminder", candidate_refs=refs,
             destination=policy.get("deliver_target") or "",
             emitted_at=now.isoformat(),
+            message=message,
         )
     except Exception:  # noqa: BLE001
         return
