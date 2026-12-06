@@ -18,6 +18,10 @@ MAX_TEXT = 160
 # Status is a chat/CLI projection, not a scheduler mutation. When a recorded job
 # actually needs verifying, keep the native read short and bounded.
 MAX_NATIVE_SECONDS = 8
+JUDGMENT_REMEDY = (
+    "portal and requested reminders are unaffected; background judgment will resume "
+    "once a supported judgment route is chosen"
+)
 
 
 def _text(value: Any, limit: int = MAX_TEXT) -> str:
@@ -179,14 +183,15 @@ def model_capability_health(route: Any, *, paused: bool = False) -> dict[str, An
         lookup_error = _text(current.get("route_lookup_error"), 160)
         reason = "configured model route could not be determined on this host"
         if lookup_error:
-            reason += f" ({lookup_error})"
+            reason += f"; route lookup unavailable ({lookup_error})"
         outcome.update({
             "status": "blocked",
             "healthy": False,
             "reason": reason,
             "remedy": ("Restore native route introspection and re-check status; an "
                        "unknown route is not treated as intentionally unconfigured."),
-            "detail": reason + "; no model call was made",
+            "detail": f"background judgment blocked: {reason}; no model call was made; "
+                      + JUDGMENT_REMEDY,
         })
         return outcome
     if not requested:
@@ -219,9 +224,114 @@ def model_capability_health(route: Any, *, paused: bool = False) -> dict[str, An
         "healthy": False,
         "reason": reason,
         "remedy": remedy,
-        "detail": reason + "; no model call was made",
+        "detail": f"background judgment blocked: {reason}; no model call was made; "
+                  + JUDGMENT_REMEDY,
     })
     return outcome
+
+
+def portal_schedule(jobs: list[dict[str, Any]], ownership: dict[str, Any]) -> str:
+    """Project the schedule of the ledger-owned portal job."""
+    try:
+        from .. import cron as cron_mod
+    except ImportError:  # direct/standalone import
+        import cron as cron_mod
+
+    record = cron_mod.owned_job_record(ownership, cron_mod.PORTAL_JOB_NAME)
+    if not record or not record.get("id"):
+        return ""
+    recorded_id = str(record["id"])
+    for job in jobs:
+        if (job.get("name") == cron_mod.PORTAL_JOB_NAME
+                and str(job.get("id") or job.get("job_id") or "") == recorded_id):
+            schedule = job.get("schedule")
+            if isinstance(schedule, dict):
+                schedule = schedule.get("display") or schedule.get("value")
+            live = _text(job.get("schedule_display") or schedule)
+            recorded = _text(record.get("schedule"))
+            return live or (f"{recorded} (recorded)" if recorded else "")
+    return ""
+
+
+def lane_report(jobs: dict[str, Any], *, portal_schedule: str, paused: bool,
+                caps: dict[str, Any], config: dict[str, Any] | None,
+                model_capability: dict[str, Any]) -> dict[str, Any]:
+    """Describe service using only metadata the caller has already read."""
+    try:
+        from .. import cron as cron_mod
+    except ImportError:  # direct/standalone import
+        import cron as cron_mod
+
+    available = bool(jobs.get("available"))
+    owned = {row["name"]: row for row in jobs.get("owned") or []} if available else {}
+
+    def job_state(job: dict[str, Any] | None, *, required: bool) -> tuple[str, str]:
+        if not available:
+            return "fail", "cron listing unavailable"
+        if job is None:
+            return ("fail" if required else "off"), "no owned job"
+        state = _text(job.get("state")).lower()
+        if state in {"paused", "disabled", "stopped"}:
+            return "off", "owned job paused"
+        if state in {"completed", "error"}:
+            return "fail", f"owned job state is {state}"
+        return "ok", "owned job present"
+
+    def lane(name: str, state: str, detail: str) -> dict[str, Any]:
+        return {"id": name, "ok": state == "ok", "state": state, "detail": detail}
+
+    monitoring = caps.get("monitoring", "public-only")
+    collection = (owned.get(cron_mod.MONITORING_JOB_NAME)
+                  or owned.get(cron_mod.LEGACY_PILOT_JOB_NAME))
+    collection_state, collection_detail = job_state(collection, required=True)
+    if paused:
+        collection_state, collection_detail = "off", "monitoring paused"
+    elif monitoring == "off":
+        collection_state, collection_detail = "off", "monitoring off"
+    sources = [
+        (str(row.get("last_success_at") or ""), name,
+         str(row.get("status") or row.get("freshness") or "unknown"))
+        for name, row in (caps.get("truth") or {}).items()
+        if isinstance(row, dict) and row.get("configured")
+    ]
+    dated = sorted(source for source in sources if source[0])
+    if dated:
+        oldest, freshest = dated[0], dated[-1]
+        freshness = (f"freshest recorded source {freshest[1]} is {freshest[2]}, "
+                     f"oldest recorded source {oldest[1]} is {oldest[2]}")
+    elif sources:
+        freshness = ", ".join(f"{name} is {status}" for _, name, status in sorted(sources))
+    else:
+        freshness = "no source freshness recorded"
+
+    portal_state, portal_detail = job_state(owned.get(cron_mod.PORTAL_JOB_NAME), required=False)
+    reminder_state, reminder_detail = job_state(owned.get(cron_mod.REMINDER_JOB_NAME), required=True)
+    if paused:
+        reminder_state, reminder_detail = "off", "reminders paused"
+
+    preparation = (config or {}).get("preparation") or {}
+    preparation_enabled = (bool(preparation.get("enabled"))
+                           and preparation.get("mode") != "review_only")
+    preparation_state = "ok" if preparation_enabled and not paused else "off"
+    preparation_detail = ("off (not enabled)" if not preparation_enabled
+                          else "off (paused)" if paused else "enabled")
+
+    lanes = [
+        lane("collection_lane", collection_state,
+             f"{monitoring} mode, {collection_detail}, {freshness}"),
+        lane("portal_lane", portal_state,
+             f"{portal_detail}, schedule {portal_schedule or 'unavailable'}, "
+             "independent of model capability"),
+        lane("reminders_lane", reminder_state, reminder_detail),
+        lane("preparation_lane", preparation_state, preparation_detail),
+    ]
+    if config is None or not available or "fail" in (collection_state, reminder_state):
+        service_state = "blocked"
+    elif model_capability.get("healthy") and all(row["ok"] for row in lanes):
+        service_state = "full"
+    else:
+        service_state = "partial"
+    return {"service_state": service_state, "lanes": lanes}
 
 
 def _owned_jobs(backend: Any = None, *, probe_empty: bool = False) -> dict[str, Any]:
@@ -257,6 +367,7 @@ def _owned_jobs(backend: Any = None, *, probe_empty: bool = False) -> dict[str, 
     missing: list[str] = []
     state = "owned" if owned else "none"
     next_run = ""
+    schedule = ""
     available = False
     if not recorded and not probe_empty:
         # Chat/mobile status: no child CLI at all; the ledger is the whole answer.
@@ -293,6 +404,8 @@ def _owned_jobs(backend: Any = None, *, probe_empty: bool = False) -> dict[str, 
                    for row in classified.get("foreign") or []
                    if isinstance(row, dict)][:MAX_LIST]
         missing = _bounded_list(classified.get("missing"))
+        if probe_empty:
+            schedule = portal_schedule(jobs, ownership)
         owned = [{"id": _text(row.get("id"), 80),
                   "name": _text(row.get("name"), 80),
                   "state": _text(row.get("state"), 32)}
@@ -319,6 +432,7 @@ def _owned_jobs(backend: Any = None, *, probe_empty: bool = False) -> dict[str, 
         "ids": _bounded_list([row.get("id") or row.get("name") for row in owned]),
         "count": len(owned),
         "next_schedule": next_run,
+        "portal_schedule": schedule,
         "state": state,
         "foreign": foreign,
         "missing": missing,
@@ -439,6 +553,7 @@ def collect(ctx: Any, service: Any = None, *,
         "owned_job_ids": jobs.get("ids") or [],
         "owned_job_count": int(jobs.get("count") or 0),
         "next_schedule": jobs.get("next_schedule") or "",
+        "portal_schedule": jobs.get("portal_schedule") or "",
         "health_incident": health,
         "prepare_queue": queue,
     }

@@ -1093,6 +1093,7 @@ def _job_states() -> dict[str, Any]:
     ownership = cron_mod.load_job_ownership(paths.job_ownership_path())
     classified = cron_mod.classify_jobs(jobs, ownership)
     classified["available"] = True
+    classified["portal_schedule"] = secretary_status.portal_schedule(jobs, ownership)
     return classified
 
 
@@ -1126,11 +1127,13 @@ def status_command(args: argparse.Namespace) -> int:
     # silently replaced by a file/default).
     config_error = ""
     config_summary: dict[str, Any] = {}
+    config = None
     destination = ""
     try:
         _loaded = _authoritative_config()
         config_summary = _loaded.summary()
         destination = _loaded.config["notification"]["destination"]
+        config = _loaded.config
     except Exception as exc:  # noqa: BLE001 - status must degrade, not crash
         config_error = str(exc)
     active_reminders = sum(
@@ -1147,15 +1150,16 @@ def status_command(args: argparse.Namespace) -> int:
                                        "blockers": [type(exc).__name__]},
                       "jobs": {"available": False, "owned": [], "foreign": [],
                                "missing": [], "state": "unavailable"},
-                      "health_incident": None,
+                      "health_incident": {},
                       "prepare_queue": {"ready": 0, "error": type(exc).__name__},
                       "owned_jobs": [], "next_schedule": "",
                       "onboarding": {"status": "not_started", "next_step": "basics"}}
     model_routes: dict[str, Any] = dict(projection.get("model_status") or {})
+    paused = bool(projection.get("paused", secretary_status._paused(prefs)))
     model_capability = dict(projection.get("model_capability") or {})
     if not model_capability:
         model_capability = secretary_status.model_capability_health(
-            model_routes, paused=_is_paused())
+            model_routes, paused=paused)
     onboarding = dict(projection.get("onboarding") or {})
     onboarding.pop("next_question", None)
     onboarding = onboarding or {"status": "not_started", "next_step": "basics"}
@@ -1171,8 +1175,9 @@ def status_command(args: argparse.Namespace) -> int:
                        + (destination or "<target>")
                        + " (then an explicitly authorised native canary)")
     payload = {
-        "plugin": paths.PLUGIN_NAME,        "enabled": not _is_paused(),
-        "paused": _is_paused(),
+        "plugin": paths.PLUGIN_NAME,
+        "enabled": not paused,
+        "paused": paused,
         "policy_present": paths.policy_path().is_file(),
         "data_root": str(paths.data_root()),
         "jobs": job_states,
@@ -1209,6 +1214,10 @@ def status_command(args: argparse.Namespace) -> int:
             "snoozes": len(prefs.get("snoozes", [])),
         },
     }
+    payload.update(secretary_status.lane_report(
+        job_states, portal_schedule=projection.get("portal_schedule") or "",
+        paused=paused, caps=caps, config=config, model_capability=model_capability,
+    ))
     if caps.get("monitoring") == "public-only":
         monitoring = (f"public-only (calendar/tasks unavailable; set {_secretary_env_hint()} "
                       "to the library 'src' directory)")
@@ -1311,10 +1320,12 @@ def doctor_command(args: argparse.Namespace) -> int:
     # a present-but-invalid setting is a CRITICAL failure and can never be
     # ignored via a fixture or a file default.
     gws_enabled = False
+    config = None
     try:
         _loaded = _authoritative_config()
         gws_enabled = bool(_loaded.config.get("adapters", {}).get("gws_calendar"))
         _destination = _loaded.config["notification"]["destination"]
+        config = _loaded.config
         add("user_config_valid", True,
             ("present" if _loaded.present else "defaults (no user configuration)")
             + f"; deliver={_destination or 'local (default)'}",
@@ -1335,6 +1346,8 @@ def doctor_command(args: argparse.Namespace) -> int:
     add("native_context", get_native_context() is not None,
         "host ctx available" if get_native_context() is not None else "offline (subprocess route)",
         critical=False)
+    paused = False
+    model_start = len(checks)
     try:
         from .secretary_models import effective_route_status
         from proactive_pilot.native_runtime import bound_model_lane_status
@@ -1344,8 +1357,9 @@ def doctor_command(args: argparse.Namespace) -> int:
             _ctx, strict_active=bool((_bound or {}).get("strict_active")))
         if _bound:
             _route.update(_bound)
+        paused = _is_paused()
         _capability = secretary_status.model_capability_health(
-            _route, paused=_is_paused())
+            _route, paused=paused)
         add("model_capability", bool(_capability.get("healthy", True)),
             str(_capability.get("detail") or ""),
             critical=not bool(_capability.get("healthy", True)))
@@ -1358,19 +1372,27 @@ def doctor_command(args: argparse.Namespace) -> int:
                if _route.get("blockers") else ""),
             critical=False)
     except Exception as exc:  # noqa: BLE001
-        add("model_capability", False,
-            f"model capability check unavailable ({type(exc).__name__})",
-            critical=True)
+        _capability = secretary_status.model_capability_health(
+            {"route_lookup_error": type(exc).__name__})
+        add("model_capability", False, _capability["detail"], critical=True)
         add("model_strict_capability", False,
             f"route capability check unavailable ({type(exc).__name__})", critical=False)
     failed = [c for c in checks if c["critical"] and not c["ok"]]
     payload = {"ok": not failed, "checks": checks, "failed": [c["check"] for c in failed],
                "capabilities": caps}
-    human = "\n".join(
+    payload.update(secretary_status.lane_report(
+        jobs, portal_schedule=jobs.get("portal_schedule") or "", paused=paused,
+        caps=caps, config=config, model_capability=_capability,
+    ))
+    human_checks = [
         f"[{'ok' if c['ok'] else ('FAIL' if c['critical'] else 'off')}] "
         f"{c['check']}: {c['detail']}" for c in checks
-    )
-    _emit(payload, as_json=as_json, human=human)
+    ]
+    human_checks[model_start:model_start] = [
+        f"[{'FAIL' if row['state'] == 'fail' else row['state']}] "
+        f"{row['id']}: {row['detail']}" for row in payload["lanes"]
+    ]
+    _emit(payload, as_json=as_json, human="\n".join(human_checks))
     return 0 if not failed else 1
 
 
