@@ -71,7 +71,7 @@ MAX_SNAPSHOT_ITEMS = 12
 MAX_SNAPSHOT_CHARS = 500
 RESERVED_TASK_SLOTS = 8
 VALID_CONFIDENCE = {"low", "medium", "high"}
-VALID_STATUSES = {"active", "revoked", "expired", "superseded"}
+VALID_STATUSES = {"active", "dormant", "revoked", "expired", "superseded"}
 SUPPORTED_SCOPES = {"public", "reddit", "github"}
 _HONORIFIC_RE = re.compile(r"\b(mr|mrs|ms|miss|dr|prof|sir|madam|mister)\b", re.I)
 _PERSONAL_RE = re.compile(r"\b(my|me|mine|myself|our|ours|we|us|i)\b", re.I)
@@ -857,7 +857,9 @@ def _goal_expired(goal: dict[str, Any], now: datetime) -> bool:
         return True  # malformed expiry fails closed (no read)
 
 
-def goal_is_active(goal: dict[str, Any], now: datetime) -> bool:
+def goal_is_active(goal: dict[str, Any], now: datetime, *, lease_active=None) -> bool:
+    if isinstance(goal, dict) and lease_active is not None:
+        return lease_active and goal.get("status") in {"active", "dormant", "expired", "superseded"}
     return (isinstance(goal, dict) and str(goal.get("status") or "") == "active"
             and not _goal_expired(goal, now))
 
@@ -872,18 +874,27 @@ def _goal_in_backoff(goal: dict[str, Any], now: datetime) -> bool:
         return True
 
 
-def active_goals(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+def active_goals(data: dict[str, Any], now: datetime, *, lease_status=None) -> list[dict[str, Any]]:
     goals = [g for g in data.get("goals", {}).values() if isinstance(g, dict)
-             and goal_is_active(g, now)]
+             and goal_is_active(g, now, lease_active=lease_status(g) if lease_status else None)]
     return sorted(goals, key=lambda g: str(g.get("id")))
 
 
-def sweep_expired(data: dict[str, Any], now: datetime) -> list[str]:
-    """Mark active goals whose TTL elapsed as ``expired``; return their ids."""
+def sweep_expired(data: dict[str, Any], now: datetime, *, lease_status=None) -> list[str]:
+    """Project lease dormancy and expire legacy goals whose TTL elapsed."""
     expired: list[str] = []
     for gid, goal in list(data.get("goals", {}).items()):
-        if isinstance(goal, dict) and str(goal.get("status")) == "active" and _goal_expired(goal, now):
-            goal["status"] = "expired"
+        if not isinstance(goal, dict) or goal.get("status") in {"revoked", "superseded"}:
+            continue
+        status = lease_status(goal) if lease_status else None
+        if status is not None:
+            state = "active" if status else "dormant"
+        elif _goal_expired(goal, now):
+            state = "expired"
+        else:
+            continue
+        if goal.get("status") != state:
+            goal["status"] = state
             goal["updated_at"] = now.isoformat()
             expired.append(str(gid))
     if expired:
@@ -972,15 +983,17 @@ def add_inferred_goal(data: dict[str, Any], interest: dict[str, Any],
     return goal
 
 
-def revoke_inferred_goal(data: dict[str, Any], goal_id: str, now: datetime) -> dict[str, Any]:
+def revoke_inferred_goal(data: dict[str, Any], goal_id: str, now: datetime, *,
+                         preserve_plan: bool = False) -> dict[str, Any]:
     goal = data.get("goals", {}).get(str(goal_id))
     if not isinstance(goal, dict):
         raise InferredGoalError(f"no inferred goal with id {goal_id!r}")
     goal["status"] = "revoked"
     goal["revoked_at"] = now.isoformat()
-    goal["plan"] = None
-    goal["plan_version"] = 0
-    goal["plan_at"] = ""
+    if not preserve_plan:
+        goal["plan"] = None
+        goal["plan_version"] = 0
+        goal["plan_at"] = ""
     goal["updated_at"] = now.isoformat()
     # Record a DURABLE normalized tombstone in a registry field that is separate
     # from ``goals``. A later proposal of the same topic (even with different
@@ -1176,7 +1189,7 @@ def _ready_goal(goals: list[dict[str, Any]], now: datetime, force: bool) -> dict
 
 
 def _supersede_stale(data: dict[str, Any], keep_id: str, fingerprint: str,
-                     now: datetime) -> list[str]:
+                     now: datetime, *, lease_status=None) -> list[str]:
     """Retire active goals derived from a DIFFERENT context than ``fingerprint``.
 
     A context change revises the inferred goal rather than retaining an unrelated
@@ -1188,15 +1201,22 @@ def _supersede_stale(data: dict[str, Any], keep_id: str, fingerprint: str,
     for gid, goal in list(data.get("goals", {}).items()):
         if str(gid) == str(keep_id) or not isinstance(goal, dict):
             continue
-        if not goal_is_active(goal, now):
+        managed = lease_status(goal) is not None if lease_status else False
+        if goal.get("status") in {"revoked", "superseded"} or (
+            not managed and not goal_is_active(goal, now)
+        ):
             continue
         if str(goal.get("context_fingerprint") or "") == str(fingerprint):
             continue
         goal["status"] = "superseded"
         goal["superseded_at"] = now.isoformat()
-        goal["plan"] = None
-        goal["plan_version"] = 0
-        goal["plan_at"] = ""
+        if managed:
+            goal["superseded_by"] = keep_id
+            data["goals"][keep_id].setdefault("supersedes", []).append(str(gid))
+        else:
+            goal["plan"] = None
+            goal["plan_version"] = 0
+            goal["plan_at"] = ""
         goal["updated_at"] = now.isoformat()
         retired.append(str(gid))
     return retired
@@ -1227,7 +1247,7 @@ def _apply_preference_flags(goals: list[dict[str, Any]], policy: dict[str, Any],
 def select_goal(
     data: dict[str, Any], policy: dict[str, Any], now: datetime, *,
     context: list[str] | None, proposer: Any, force: bool = False,
-    privacy_verifier: Any = None,
+    privacy_verifier: Any = None, lease_status=None,
 ) -> dict[str, Any] | None:
     """Return ONE reusable active goal, or propose/register a revised one.
 
@@ -1246,7 +1266,7 @@ def select_goal(
     if not bool(policy.get("adaptive_inferred_goals_enabled", False)):
         return None
     ensure_fingerprint_salt(data)
-    goals = active_goals(data, now)
+    goals = active_goals(data, now, lease_status=lease_status)
     fingerprint = _context_fingerprint(context, str(data.get("fingerprint_salt") or ""))
     changed = bool(fingerprint) and fingerprint != str(data.get("context_fingerprint") or "")
     # Preference/snooze gate FIRST: cached selection is never exempt.
@@ -1283,7 +1303,8 @@ def select_goal(
     revoked_topics = _revoked_topic_keys(data)
     for interest in interests:
         norm = _normalized_topic(interest["topic"])
-        if norm in active_topics or norm in revoked_topics:
+        if (norm in active_topics or norm in revoked_topics or
+                (lease_status is not None and lease_status({"public_topic": interest["topic"]}) is False)):
             continue
         if _blocked_by_preference(interest["topic"], policy.get("_preferences") or {}, now):
             continue
@@ -1296,13 +1317,15 @@ def select_goal(
         # phrase. Re-check the FINAL topic so a de-identified proposal can never
         # resolve onto a revoked (or already-active) topic and resurrect it.
         final_norm = _normalized_topic(interest["topic"])
-        if final_norm in revoked_topics or final_norm in active_topics:
+        if (final_norm in revoked_topics or final_norm in active_topics or
+                (lease_status is not None and lease_status({"public_topic": interest["topic"]}) is False)):
             continue
         revision = _privacy_revision(interest["topic"], fingerprint, privacy_verifier)
         goal = add_inferred_goal(data, interest, policy, now, fingerprint=fingerprint,
                                  privacy_revision=revision)
         if changed:
-            _supersede_stale(data, str(goal.get("id") or ""), fingerprint, now)
+            _supersede_stale(data, str(goal.get("id") or ""), fingerprint, now,
+                             lease_status=lease_status)
         data["context_fingerprint"] = fingerprint
         data["updated_at"] = now.isoformat()
         return goal
@@ -1357,6 +1380,9 @@ def inferred_command(args: Any) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     if action == "inferred-revoke":
+        from .adaptive import load_adaptive_registry, purge_watch_evidence, watch_lease_status
+        from .leases import LeaseSelection
+
         goal_id = str(getattr(args, "id", "") or "")
         if not goal_id:
             print("proactive-secretary inferred revoke rejected: --id is required", file=sys.stderr)
@@ -1366,17 +1392,23 @@ def inferred_command(args: Any) -> int:
                 if not acquired:
                     raise InferredGoalError("adaptive store is locked by another writer")
                 data = load_inferred_registry(store, strict=True)
-                goal = revoke_inferred_goal(data, goal_id, now)
+                current = data["goals"].get(goal_id)
+                if current is None:
+                    raise InferredGoalError(f"no inferred goal with id {goal_id!r}")
+                leases = LeaseSelection(store, now)
+                routes = load_adaptive_registry(store)["sources"]
+                managed = watch_lease_status(current, routes, leases) is not None
+                goal = revoke_inferred_goal(data, goal_id, now, preserve_plan=managed)
+                topic = goal["public_topic"]
                 save_inferred_registry(store, data)
         except (InferredGoalError, CorruptStateError) as exc:
             print(f"proactive-secretary inferred revoke rejected: {exc}", file=sys.stderr)
             return 2
-        try:
-            from .adaptive import purge_watch_evidence
-
-            purge_watch_evidence(store, goal_id)
-        except Exception:  # noqa: BLE001 - evidence purge never blocks revocation
-            pass
+        if not managed:
+            try:
+                purge_watch_evidence(store, goal_id, goal=topic)
+            except Exception:  # noqa: BLE001 - evidence purge never blocks revocation
+                pass
         print(json.dumps({
             "inferred": "revoked",
             "id": goal.get("id"),

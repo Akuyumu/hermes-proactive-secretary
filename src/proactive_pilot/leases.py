@@ -7,11 +7,12 @@ import json
 import os
 import re
 import stat
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from .discovery_search import prepare_query
+from .discovery_search import SearchInputError, prepare_query
 from .publicfeeds import URLRejected, validate_public_url
 from .state import CorruptStateError
 
@@ -91,6 +92,10 @@ def _read(directory):
             data = json.load(handle)
     except ValueError as exc:
         raise CorruptStateError(f"{LEASE_FILE}: invalid JSON") from exc
+    return _validate_document(data)
+
+
+def _validate_document(data):
     if (not isinstance(data, dict) or data.get("schema") != SCHEMA
             or type(data.get("revision")) is not int or data["revision"] < 0
             or any(not isinstance(data.get(key), dict)
@@ -349,11 +354,14 @@ def sweep_expired(store, *, now=None) -> list[dict]:
 def lease_state(store, *, now=None) -> dict:
     """Read effective statuses, including unswept expiry, without writing."""
     now = _now(store, now)
-    try:
-        with _directory(store) as directory:
-            data = _read(directory)
-    except FileNotFoundError:
-        data = _empty()
+    if hasattr(store, "root"):
+        try:
+            with _directory(store) as directory:
+                data = _read(directory)
+        except FileNotFoundError:
+            data = _empty()
+    else:
+        data = _validate_document(store.load(LEASE_FILE, _empty(), strict=True))
     counts = {"active": 0, "lapsed": 0, "pinned": 0}
     for record in data["leases"].values():
         active = _active(record, now)
@@ -361,6 +369,78 @@ def lease_state(store, *, now=None) -> dict:
         counts[record["status"]] += 1
         counts["pinned"] += active and record["origin"] == "owner"
     return {"revision": data["revision"], **counts, "leases": data["leases"]}
+
+
+class LeaseSelection:
+    """Effective eligibility for one collection or planning pass.
+
+    None means the URL or goal has never been leased. A URL is eligible as
+    long as any of its leases is active, regardless of the recorded route kind.
+    """
+
+    def __init__(self, store, now: datetime):
+        self.urls: dict[str, bool] = {}
+        self.goals: dict[str, bool] = {}
+        self.pins: dict[str, bool] = {}
+        self.goal_urls: dict[str, set[str]] = {}
+        records = lease_state(store, now=now)["leases"] if store is not None else {}
+        for record in records.values():
+            goal = record["goal"].casefold()
+            active = record["status"] == "active"
+            self.goals[goal] = self.goals.get(goal, False) or active
+            url = record["source"]["url"]
+            index, key = (self.urls, url) if url else (self.pins, goal)
+            index[key] = index.get(key, False) or active
+            if url:
+                self.goal_urls.setdefault(goal, set()).add(url)
+
+    def goal_key(self, topic) -> str:
+        if self.goals:
+            try:
+                return public_lease_text(topic).casefold()
+            except SearchInputError:
+                pass
+        return ""
+
+    def goal_status(self, topic) -> bool | None:
+        goal = self.goal_key(topic)
+        if any(self.urls[url] for url in self.goal_urls.get(goal, ())):
+            return True
+        return self.goals.get(goal)
+
+    def source_status(self, record: dict) -> bool | None:
+        status = self.urls.get(record.get("url"))
+        if status is not None:
+            return status
+        return self.pins.get(record.get("lease_goal"))
+
+    def source_eligible(self, record: dict) -> bool:
+        active = self.urls.get(record.get("url"))
+        if active is not None:
+            return active
+        return (not record.get("parked") and not record.get("superseded_by")
+                and self.source_status(record) is not False)
+
+    def eligible_sources(self, records: Iterable[dict]) -> list[dict]:
+        """Select one route per actively leased URL, preferring a current row."""
+        selected = []
+        slots = {}
+        for record in records:
+            if not self.source_eligible(record):
+                continue
+            url = record.get("url")
+            if url not in self.urls:
+                selected.append(record)
+                continue
+            if url not in slots:
+                slots[url] = len(selected)
+                selected.append(record)
+                continue
+            prior = selected[slots[url]]
+            if ((prior.get("superseded_by") or prior.get("parked"))
+                    and not (record.get("superseded_by") or record.get("parked"))):
+                selected[slots[url]] = record
+        return selected
 
 
 def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,

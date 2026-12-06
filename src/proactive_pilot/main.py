@@ -297,6 +297,7 @@ def collect_public_and_adaptive(
                 policy, store=store,
                 watch_id=str(_plan.get("watch_id") or ""),
                 watch_version=int(_plan.get("watch_version") or 0),
+                preserve_watch_history=bool((prepared or {}).get("lease_managed")),
                 revision_token=str(_plan.get("privacy_revision")
                                    or _plan.get("context_revision") or ""))
     if (maintenance_on and search_bridge is None
@@ -307,6 +308,7 @@ def collect_public_and_adaptive(
             policy, store=store,
             watch_id=str(_plan.get("watch_id") or "maintenance"),
             watch_version=int(_plan.get("watch_version") or 0),
+            preserve_watch_history=bool((prepared or {}).get("lease_managed")),
             revision_token=str(_plan.get("privacy_revision")
                                or _plan.get("context_revision") or ""))
     if adaptive_first is None:

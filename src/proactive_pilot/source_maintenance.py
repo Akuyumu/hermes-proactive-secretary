@@ -259,6 +259,7 @@ def search_alternatives(
     resolver: Callable[[str], list[str]] | None = None,
     context: list[str] | None = None,
     privacy_verifier: Any = None,
+    leases=None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Search broad public web through the existing vetted discovery path."""
     intent = _source_intent(rec)
@@ -302,7 +303,7 @@ def search_alternatives(
     try:
         sources, summary = discover_public_sources(
             plan, policy, search_bridge, budget=search_budget, now=now,
-            resolver=resolver, overall_budget=overall_budget)
+            resolver=resolver, overall_budget=overall_budget, leases=leases)
     except Exception as exc:  # noqa: BLE001 - reported, never silently adopted
         return [], {"status": "search_failed", "reason": type(exc).__name__}
     live_urls = {str(other.get("url") or "") for other in registry.get("sources", {}).values()
@@ -486,6 +487,7 @@ def attempt_replacements(
     watch_active: Callable[[str], bool] | None = None,
     context: list[str] | None = None,
     privacy_verifier: Any = None,
+    leases=None,
 ) -> list[dict[str, Any]]:
     """Search, verify and adopt at most one equivalent public source per cycle."""
     if not maintenance_enabled(policy):
@@ -501,6 +503,10 @@ def attempt_replacements(
         if checked >= max_sources or budget <= 0:
             break
         if not isinstance(rec, dict):
+            continue
+        # Automatic adoption parks the old route. Leased routes can only be
+        # withdrawn through the lease lifecycle.
+        if leases is not None and leases.source_status(rec) is not None:
             continue
         if watch_active is not None and not watch_active(str(rec.get("watch_id") or "")):
             continue
@@ -536,7 +542,8 @@ def attempt_replacements(
         candidates, summary = search_alternatives(
             rec, registry, policy, now=now, search_bridge=search_bridge,
             search_budget=search_budget, overall_budget=overall_budget,
-            resolver=resolver, context=context, privacy_verifier=privacy_verifier)
+            resolver=resolver, context=context, privacy_verifier=privacy_verifier,
+            leases=leases)
         maintenance["last_search"] = summary
         if not candidates:
             status = str(summary.get("status") or "no_alternative")
@@ -564,6 +571,9 @@ def attempt_replacements(
             continue
         shut = False
         for candidate in candidates:
+            url = str(candidate.get("url") or "")
+            if leases is not None and url in leases.urls:
+                continue
             if budget <= 0:
                 break
             if can_attempt is not None and not can_attempt():
@@ -577,7 +587,6 @@ def attempt_replacements(
             # Official typed sources must be parsed/validated by their original
             # specialized route, not relabelled as a generic web_page.
             probe_kind = str(rec.get("kind") or kind) if _typed_official(rec) else kind
-            url = str(candidate.get("url") or "")
             _charge_attempt()
             try:
                 result = probe(probe_kind, url, _source_intent(rec))
@@ -605,7 +614,8 @@ def attempt_replacements(
                     "at": now.isoformat()}
                 continue
             adopted_event = _adopt(registry, rec, sid, candidate, result, decision,
-                                   reason=reason, now=now, origin=origin, policy=policy)
+                                   reason=reason, now=now, origin=origin, policy=policy,
+                                   leases=leases)
             if adopted_event is not None:
                 adopted.append(adopted_event)
                 budget = 0
@@ -621,7 +631,7 @@ def attempt_replacements(
 def _adopt(
     registry: dict[str, Any], rec: dict[str, Any], sid: str, candidate: dict[str, Any],
     result: Any, decision: dict[str, Any], *, reason: str, now: datetime,
-    origin: str, policy: dict[str, Any],
+    origin: str, policy: dict[str, Any], leases=None,
 ) -> dict[str, Any] | None:
     kind = str(rec.get("kind") or candidate.get("kind") or "web_page") \
         if _typed_official(rec) else str(candidate.get("kind") or "web_page")
@@ -644,8 +654,9 @@ def _adopt(
     else:
         limit = int(policy.get("max_public_registry",
                                policy.get("adaptive_registry_limit", 12)) or 12)
-    live = [r for r in registry.get("sources", {}).values()
-            if isinstance(r, dict) and not r.get("parked")]
+    records = [r for r in registry.get("sources", {}).values() if isinstance(r, dict)]
+    live = (leases.eligible_sources(records) if leases is not None
+            else [r for r in records if not r.get("parked")])
     # The old record is about to be parked, so replacement is capacity-NEUTRAL:
     # count the post-replacement live set, not the pre-replacement set.
     net_live = len(live) - (1 if any(r is rec for r in live) else 0)

@@ -20,8 +20,8 @@ Safety (fail-closed, no fabricated coverage):
   from it can mutate a watch, plan, preference or permission.
 - A backend that is empty/unsupported/rate-limited registers NOTHING and is
   reported honestly; no feed and no result URL is ever fabricated.
-- Registration is bounded (``native_search_max_discovered_sources``) and tagged
-  with provenance + watch id + plan version so a watch revision retires it.
+- Registration is bounded and tagged with provenance, watch id and plan version.
+  Reconciliation preserves the history of routes with leases.
 """
 from __future__ import annotations
 
@@ -152,6 +152,7 @@ def discover_public_sources(
     resolver: Callable[[str], list[str]] | None = None,
     now: datetime | None = None,
     overall_budget: Any = None,
+    leases=None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Search the broad public web for one plan and vet recurring sources.
 
@@ -224,6 +225,8 @@ def discover_public_sources(
         for hit in outcome.hits:
             if len(sources) >= pool_cap:
                 break
+            if leases is not None and leases.urls.get(hit.url) is False:
+                continue
             try:
                 vetted_url = vet_discovered_url(hit.url, resolver=resolver)
             except DiscoveryRejected:
@@ -301,7 +304,7 @@ def load_failure_ledger(registry: dict[str, Any]) -> dict[str, Any]:
 
 
 def note_discovered_failure_state(
-    registry: dict[str, Any], now: datetime,
+    registry: dict[str, Any], now: datetime, *, leases=None,
 ) -> None:
     """Persist/clear failure state for every live discovered record.
 
@@ -312,6 +315,8 @@ def note_discovered_failure_state(
     ledger = load_failure_ledger(registry)
     for rec in list(registry.get("sources", {}).values()):
         if not rec.get("discovered"):
+            continue
+        if leases is not None and leases.source_status(rec) is False:
             continue
         url = str(rec.get("url") or "")
         if not url:
@@ -327,7 +332,9 @@ def note_discovered_failure_state(
             }
     # Bound the ledger, dropping the oldest failure entries first.
     if len(ledger) > MAX_FAILURE_RECORDS:
-        oldest = sorted(ledger.items(), key=lambda kv: str(kv[1].get("last_failure_at", "")))
+        oldest = sorted(((url, row) for url, row in ledger.items()
+                         if leases is None or url not in leases.urls),
+                        key=lambda kv: str(kv[1].get("last_failure_at", "")))
         for url, _ in oldest[:len(ledger) - MAX_FAILURE_RECORDS]:
             ledger.pop(url, None)
 
@@ -356,13 +363,15 @@ def ensure_discovered_sources(
     now: datetime,
     *,
     resolver: Callable[[str], list[str]] | None = None,
+    leases=None,
+    lease_goal: str = "",
 ) -> int:
     """Reconcile discovered sources for one watch into the adaptive registry.
 
-    A plan revision retires superseded queries/pages. Within one revision the
-    LIVE set is bounded by ``native_search_max_discovered_sources`` (never
-    increased); a source that has failed past the threshold is quarantined for a
-    bounded backoff and its slot is handed to an alternative from the bounded
+    A plan revision supersedes managed routes and retires legacy routes. Within
+    one revision the chosen set is bounded by ``native_search_max_discovered_sources``.
+    A source that has failed past the threshold is quarantined for a bounded
+    backoff and its slot is handed to an alternative from the bounded
     discovery pool, so the top-ranked-but-unreachable results can never
     permanently starve other viable sources. Existing records keep their cache
     and failure counters across cycles. Every record is marked ``vetted_public``
@@ -375,12 +384,15 @@ def ensure_discovered_sources(
                                DEFAULT_MAX_DISCOVERED)))
     limit = int(policy.get("adaptive_registry_limit", pf.DEFAULT_REGISTRY_LIMIT))
     ledger = load_failure_ledger(registry)
+    rows = registry.setdefault("sources", {})
 
     # Snapshot the vetted in-order pool. Re-vet to be safe; a rejected URL is
     # never registered.
     pool: list[dict[str, Any]] = []
     for src in sources:
         url = str(src.get("url") or "")
+        if leases is not None and leases.urls.get(url) is False:
+            continue
         try:
             vet_discovered_url(url, resolver=resolver)
         except DiscoveryRejected:
@@ -390,10 +402,10 @@ def ensure_discovered_sources(
     # Existing discovered records for THIS revision (keep cache/failure state).
     existing: dict[str, tuple[str, dict[str, Any]]] = {
         str(rec.get("url") or ""): (sid, rec)
-        for sid, rec in registry.get("sources", {}).items()
+        for sid, rec in rows.items()
         if str(rec.get("watch_id") or "") == wid and rec.get("discovered")
         and int(rec.get("plan_version", -1) or 0) == version
-        and not rec.get("parked")
+        and not rec.get("parked") and not rec.get("superseded_by")
     }
 
     chosen: list[tuple[str, dict[str, Any]]] = []  # (url, src-descriptor)
@@ -418,7 +430,7 @@ def ensure_discovered_sources(
         for url, (sid, rec) in sorted(
             existing.items(), key=lambda kv: int(kv[1][1].get("failures", 0) or 0)
         ):
-            if url in seen:
+            if url in seen or (leases is not None and leases.source_status(rec) is False):
                 continue
             seen.add(url)
             chosen.append((url, {"kind": rec.get("kind"), "url": url,
@@ -427,34 +439,42 @@ def ensure_discovered_sources(
             if len(chosen) >= cap:
                 break
 
-    # 3. Remove every non-chosen discovered record for the watch (retires old
-    #    revisions and quarantined alternatives).
+    # 3. Retain managed history and remove obsolete legacy routes.
     keep_sids = {existing[url][0] for url, _ in chosen if url in existing}
-    for sid, rec in list(registry.get("sources", {}).items()):
+    prior = {}
+    for sid, rec in list(rows.items()):
         if (str(rec.get("watch_id") or "") == wid and rec.get("discovered")
-                and sid not in keep_sids and not rec.get("parked")):
-            registry["sources"].pop(sid, None)
+                and not rec.get("parked")):
+            if lease_goal:
+                rec.setdefault("lease_goal", lease_goal)
+            if sid not in keep_sids:
+                if leases is not None and leases.source_status(rec) is not None:
+                    prior[sid] = rec
+                else:
+                    rows.pop(sid)
 
     # 4. Refresh/insert the chosen records (bounded by the registry limit).
-    added = 0
+    replacements = {}
     for url, src in chosen:
-        if len(registry.get("sources", {})) >= max(1, limit) and url not in existing:
-            break
         kind = str(src.get("kind") or "web_page")
-        sid = pf._source_id(kind, url)
-        existing_rec = existing.get(url, (None, None))[1]
+        sid = pf._plan_source_id(rows, kind, url, wid, version, leases, lease_goal=lease_goal)
+        existing_sid, existing_rec = existing.get(url, (None, None))
         if existing_rec is not None:
+            if (existing_sid != sid and leases is not None
+                    and leases.source_status(existing_rec) is not None):
+                prior[existing_sid] = existing_rec
+                existing_rec = dict(existing_rec, id=sid, supersedes=[])
             existing_rec["plan_version"] = version
             existing_rec["provenance"] = str(src.get("provenance")
                                              or existing_rec.get("provenance") or "")
             existing_rec["kind"] = kind
             if str(src.get("interest") or ""):
                 existing_rec["interest"] = str(src.get("interest"))
-            registry["sources"][sid] = existing_rec
-            added += 1
+            rows[sid] = existing_rec
+            replacements[sid] = existing_rec
             continue
         host = pf.canonical_host(urllib.parse.urlsplit(url).hostname or "")
-        registry.setdefault("sources", {})[sid] = {
+        record = {
             "id": sid,
             "kind": kind,
             "url": url,
@@ -477,6 +497,21 @@ def ensure_discovered_sources(
             "cache_items": [],
             "failures": 0,
         }
-        added += 1
+        if lease_goal:
+            record["lease_goal"] = lease_goal
+        managed = leases is not None and (
+            leases.source_status(record) is not None
+            or any(leases.source_status(row) is not None for row in rows.values()))
+        if not managed:
+            if len(rows) >= max(1, limit):
+                break
+            rows[sid] = record
+        elif sid not in rows:
+            if not pf._reserve_registry_slot(registry, record, limit, now, leases,
+                                             rotate_legacy=False):
+                continue
+            rows[sid] = record
+        replacements[sid] = rows[sid]
+    pf._supersede_sources(prior, replacements)
     registry["updated_at"] = now.isoformat()
-    return added
+    return len(replacements)

@@ -338,6 +338,7 @@ def build_native_bridge(    policy: dict[str, Any],
     watch_id: str = "",
     watch_version: int = 0,
     revision_token: str = "",
+    preserve_watch_history: bool = False,
     runner: Any = None,
     clock: Callable[[], float] | None = None,
     wall_clock: Callable[[], float] | None = None,
@@ -366,6 +367,7 @@ def build_native_bridge(    policy: dict[str, Any],
         cache_watch_id=watch_id,
         cache_watch_version=watch_version,
         cache_revision_token=revision_token,
+        preserve_watch_history=preserve_watch_history,
         cache_cadence_seconds=cadence_minutes * 60,
         wall_clock=wall_clock,
     )
@@ -399,6 +401,7 @@ class NativeSearchBridge:
         cache_cadence_seconds: int | None = None,
         wall_clock: Callable[[], float] | None = None,
         cache_revision_token: str = "",
+        preserve_watch_history: bool = False,
     ):
         self.runner = runner
         self.hermes_bin = hermes_bin
@@ -430,6 +433,7 @@ class NativeSearchBridge:
         self._store = cache_store
         self._watch_id = str(cache_watch_id or "")
         self._watch_version = int(cache_watch_version or 0)
+        self._preserve_watch_history = preserve_watch_history
         # Safety/context revision (e.g. the inferred privacy decision): cached
         # search results are bound to it, so a changed safety decision or context
         # revision can never replay a previously cached result.
@@ -439,7 +443,7 @@ class NativeSearchBridge:
         self._wall = wall_clock or time.time
 
     def bind_watch(self, watch_id: str, watch_version: int,
-                   revision_token: str = "") -> None:
+                   revision_token: str = "", *, preserve_history: bool = False) -> None:
         """Bind query cache identity (watch + safety/context revision)."""
         token = str(revision_token or "")
         if ((self._watch_id, self._watch_version, self._revision_token)
@@ -448,6 +452,7 @@ class NativeSearchBridge:
         self._watch_id = str(watch_id)
         self._watch_version = int(watch_version)
         self._revision_token = token
+        self._preserve_watch_history = preserve_history
 
     # -- persistent cache ---------------------------------------------------
     def _cache_key(self, query: str) -> str:
@@ -481,6 +486,8 @@ class NativeSearchBridge:
 
     def _purge_other_versions(self, data: dict[str, Any]) -> None:
         """Retire cached outcomes for previous versions of THIS watch."""
+        if self._preserve_watch_history:
+            return
         prefix = f"{self._watch_id}|v"
         keep_prefix = f"{self._watch_id}|v{self._watch_version}|"
         stale = [k for k in data.get("entries", {})

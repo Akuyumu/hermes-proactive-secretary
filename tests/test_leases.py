@@ -138,6 +138,10 @@ def test_expired_lease_lapses_and_keeps_its_identity(store):
         {**first, "status": "lapsed", "revision": first["revision"] + 1},
     ]
     assert leases.sweep_expired(store) == []
+    lapsed = leases.lease_state(store)["leases"][first["id"]]
+    assert lapsed["goal"] == first["goal"]
+    assert lapsed["evidence"] == first["evidence"]
+    assert lapsed["judgement"] == first["judgement"]
     revived = leases.upsert_lease(store, **_request(store, "revive", ref="observation-2"))
     assert revived["id"] == first["id"]
     assert revived["granted_at"] == first["granted_at"]
@@ -338,3 +342,6 @@ def test_watch_controls_lapse_matching_pin(store, action):
     state = leases.lease_state(store)
     assert state["pinned"] == 0
     assert state["leases"][pin["id"]]["lapse_reason"] == "owner_correction"
+    retained = watchstore.load_watchstore(store, strict=True)["watches"][watch["id"]]
+    assert retained["status"] == "stopped"
+    assert retained["public_topic"] == watch["public_topic"]

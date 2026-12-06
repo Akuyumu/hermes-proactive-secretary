@@ -18,8 +18,8 @@ Isolation:
 Honesty:
 - A scope with no supported public route is recorded as ``unsupported`` -- never
   as a healthy empty result and never as "nothing found".
-- A query is only ever fetched on the current, validated plan for its watch, so
-  changing a watch retires its old queries.
+- Legacy routes follow the current validated plan. Leased URLs keep their
+  eligibility across plan revisions while any lease names them actively.
 - Untrusted feed text can never mutate a watch or the plan.
 """
 from __future__ import annotations
@@ -34,9 +34,9 @@ from typing import Any
 
 from . import publicfeeds as pf
 from .collectors import Budget, SourceResult
+from .leases import LeaseSelection
 from .planner import is_supported_scope, plan_for_watch
 from .watchstore import (
-    active_watches,
     load_watchstore,
     save_watchstore,
     watch_is_active,
@@ -264,6 +264,56 @@ def load_coverage(store: Any) -> dict[str, Any]:
     return data
 
 
+def watch_lease_status(watch: dict[str, Any], sources: dict[str, dict[str, Any]],
+                       leases: LeaseSelection) -> bool | None:
+    status = leases.goal_status(watch.get("public_topic"))
+    if not watch.get("id"):
+        return status
+    for rec in sources.values():
+        if rec.get("watch_id") != watch.get("id"):
+            continue
+        route_status = leases.source_status(rec)
+        if route_status is True and leases.source_eligible(rec):
+            return True
+        if route_status is False and status is None:
+            status = False
+    return status
+
+
+def bind_watch_pin(watch: dict[str, Any], sources: dict[str, dict[str, Any]],
+                   leases: LeaseSelection) -> bool:
+    """Associate existing plan rows with their watch's goal-only pin."""
+    goal = leases.goal_key(watch.get("public_topic"))
+    if goal not in leases.pins:
+        return False
+    changed = False
+    for rec in sources.values():
+        if rec.get("watch_id") == watch["id"] and not rec.get("lease_goal"):
+            rec["lease_goal"] = goal
+            changed = True
+    return changed
+
+
+def _sweep_watches(store, data, now, registry, leases):
+    active = []
+    changed = False
+    for wid, watch in data["watches"].items():
+        status = watch_lease_status(watch, registry["sources"], leases)
+        if status is not None and watch["status"] in {"active", "dormant"}:
+            state = "active" if status else "dormant"
+            if watch["status"] != state:
+                watch.update(status=state, updated_at=now.isoformat())
+                changed = True
+        elif status is None and watch_is_retired(watch, now):
+            purge_watch_evidence(store, wid, leases=leases)
+        if watch_is_active(watch, now, lease_active=status):
+            active.append(watch)
+    if changed:
+        data["updated_at"] = now.isoformat()
+        save_watchstore(store, data)
+    return sorted(active, key=lambda w: str(w.get("id")))
+
+
 # --------------------------------------------------------------------------- #
 # Plan preparation (BEFORE any HTTP phase)
 # --------------------------------------------------------------------------- #
@@ -309,7 +359,13 @@ def prepare_inferred_plan(
         data = ip.load_inferred_registry(store, strict=True)
     except Exception:  # noqa: BLE001 - corrupt inferred state fails closed (no model/read)
         return None
-    ip.sweep_expired(data, now)
+    leases = LeaseSelection(store, now)
+    sources = load_adaptive_registry(store)["sources"]
+
+    def lease_status(goal):
+        return watch_lease_status(goal, sources, leases)
+
+    ip.sweep_expired(data, now, lease_status=lease_status)
     # Compute the shared proposal+planning allowance BEFORE any proposer call so
     # the proposer can never start when real acquisition's reservation is at
     # risk. reserve = public 10 + obligation 15 (never additive).
@@ -332,11 +388,11 @@ def prepare_inferred_plan(
     # model or exceed the inferred-goal budget.
     goal = ip.select_goal(data, proposal_policy, now, context=context,
                           proposer=effective_proposer,
-                          privacy_verifier=privacy_verifier)
+                          privacy_verifier=privacy_verifier, lease_status=lease_status)
     # Purge evidence for anything no longer legitimate (expired/superseded/
     # revoked, or active-but-preference-blocked) so a revised/blocked goal can
     # never replay obsolete evidence.
-    purge_inactive_inferred_evidence(store, data)
+    purge_inactive_inferred_evidence(store, data, lease_status=lease_status, leases=leases)
     ip.save_inferred_registry(store, data)
     if goal is None:
         return None
@@ -377,6 +433,7 @@ def prepare_inferred_plan(
     return {"status": "prepared", "reason": "", "watch": watch, "plan": plan,
             "used_model": bool(used_model), "planning_deferred": planning_deferred,
             "plan_elapsed": time.monotonic() - started, "origin": "inferred",
+            "lease_managed": lease_status(goal) is not None,
             "goal_id": str(goal.get("id") or "")}
 
 
@@ -405,7 +462,7 @@ def approved_interest_targets(policy: dict[str, Any]) -> list[str]:
 
 def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
                            planner: Any, now: datetime,
-                           plan_timeout: float | None = None) -> dict[str, Any] | None:
+                           plan_timeout: float | None = None, leases=None) -> dict[str, Any] | None:
     """Rotate one approved interest into a real bounded public query plan.
 
     Cache-first: a fresh plan for the same interest is reused with ZERO model
@@ -414,6 +471,8 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
     interests = approved_interest_targets(policy)
     from .interest_feedback import filter_interest_targets
     interests = filter_interest_targets(interests, policy, now)
+    if leases is not None:
+        interests = [topic for topic in interests if leases.goal_status(topic) is not False]
     if not interests:
         return None
     cadence = max(1, int(policy.get("adaptive_plan_cadence_minutes", 360))) * 60
@@ -438,6 +497,7 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
             "version": 1,
             "origin": "approved_interest",
         }
+        managed = leases is not None and leases.goal_status(interest) is not None
         if cached:
             try:
                 planned = datetime.fromisoformat(str(cached.get("planned_at") or ""))
@@ -449,7 +509,7 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
                     return {"status": "prepared", "reason": "", "watch": watch,
                             "plan": plan, "used_model": False,
                             "planning_deferred": False, "origin": "approved_interest",
-                            "cached": True}
+                            "lease_managed": managed, "cached": True}
         plan, used_model = plan_for_watch(
             watch, policy, planner, now=now, force=True, plan_timeout=plan_timeout)
         plans[key] = {"plan": plan, "planned_at": now.isoformat(),
@@ -457,13 +517,17 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
         # Bounded cache and fair rotation.
         ordered = sorted(plans.items(),
                          key=lambda pair: str((pair[1] or {}).get("planned_at") or ""),
-                         reverse=True)[:10]
+                         reverse=True)
+        recent = dict(ordered[:10])
+        if leases is not None:
+            recent.update((key, row) for key, row in ordered[10:]
+                          if leases.goal_status((row or {}).get("interest")) is not None)
         data = {"schema": 1, "cursor": (cursor + 1) % len(interests),
-                "plans": dict(ordered)}
+                "plans": recent}
         store.save(INTEREST_STATE, data)
     return {"status": "prepared", "reason": "", "watch": watch, "plan": plan,
             "used_model": bool(used_model), "planning_deferred": False,
-            "origin": "approved_interest", "cached": False}
+            "origin": "approved_interest", "lease_managed": managed, "cached": False}
 
 
 def prepare_adaptive_plan(
@@ -508,10 +572,9 @@ def prepare_adaptive_plan(
                     "watch": None, "plan": None, "used_model": False,
                     "planning_deferred": False, "plan_elapsed": time.monotonic() - started}
         data = load_watchstore(store, strict=True)
-        for wid, watch in list(data.get("watches", {}).items()):
-            if watch_is_retired(watch, now):
-                purge_watch_evidence(store, wid)
-        active = sorted(active_watches(data, now), key=lambda w: str(w.get("id")))
+        leases = LeaseSelection(store, now)
+        registry = load_adaptive_registry(store)
+        active = _sweep_watches(store, data, now, registry, leases)
         from .interest_feedback import filter_watches
         active = filter_watches(active, policy, now)
         if not active:
@@ -534,7 +597,7 @@ def prepare_adaptive_plan(
                 interest_plan = _prepare_interest_plan(
                     policy, clock, store=store, planner=planner, now=now,
                     plan_timeout=(float(policy.get("adaptive_plan_timeout_seconds", 60))
-                                  if overall_budget is None else None))
+                                  if overall_budget is None else None), leases=leases)
                 if interest_plan is not None:
                     interest_plan["plan_elapsed"] = time.monotonic() - started
                     return interest_plan
@@ -579,6 +642,7 @@ def prepare_adaptive_plan(
         save_watchstore(store, data)
     return {"status": "prepared", "reason": "", "watch": watch, "plan": plan,
             "used_model": bool(used_model), "planning_deferred": planning_deferred,
+            "lease_managed": watch_lease_status(watch, registry["sources"], leases) is not None,
             "plan_elapsed": time.monotonic() - started}
 
 
@@ -620,39 +684,46 @@ def plan_sources(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def ensure_adaptive_sources(
-    registry: dict[str, Any], plan: dict[str, Any], policy: dict[str, Any], now: datetime
+    registry: dict[str, Any], plan: dict[str, Any], policy: dict[str, Any], now: datetime,
+    *, leases=None, lease_goal: str = "",
 ) -> int:
     """Reconcile the adaptive registry to the current plan for this watch.
 
-    Every prior source tagged with this watch id is removed first, so a watch
-    revision retires its old queries. Adding is bounded and rotates the oldest
-    auto-added source when full. Returns the number of live sources for the
-    watch.
+    Preserve managed routes and link superseded plan rows to replacements.
+    Legacy routes retain their existing replacement and rotation behavior.
     """
     wid = str(plan.get("watch_id") or "")
+    version = int(plan.get("watch_version", 0) or 0)
+    sources = registry["sources"]
     desired = plan_sources(plan)
     desired_keys = {(s["kind"], s["url"]) for s in desired}
     # Dynamically discovered sources for this watch are owned by the discovery
     # reconciler; a plan-route reconcile must never wipe them.
-    existing = [rec for rec in registry.get("sources", {}).values()
+    existing = {sid: rec for sid, rec in sources.items()
                 if str(rec.get("watch_id") or "") == wid and not rec.get("discovered")
-                and not rec.get("parked")]
-    existing_keys = {(str(rec.get("kind") or ""), str(rec.get("url") or "")) for rec in existing}
+                and not rec.get("parked") and not rec.get("superseded_by")}
+    if lease_goal:
+        for rec in existing.values():
+            rec.setdefault("lease_goal", lease_goal)
+    existing_keys = {(rec.get("kind"), rec.get("url")) for rec in existing.values()}
     # Idempotent reconcile: when the same watch revision still maps to the same
     # route set, keep the existing records so cadence/cache are preserved. A
     # revision (or a retired query) changes the set and triggers replacement.
     if existing and existing_keys == desired_keys and all(
-        int(rec.get("plan_version", -1)) == int(plan.get("watch_version", 0) or 0)
-        for rec in existing
+        int(rec.get("plan_version", -1)) == version for rec in existing.values()
     ):
         return len(existing)
-    for sid in [key for key, rec in registry.get("sources", {}).items()
-                if str(rec.get("watch_id") or "") == wid and not rec.get("discovered")
-                and not rec.get("parked")]:
-        registry["sources"].pop(sid, None)
+    prior = {}
+    for sid, rec in existing.items():
+        if leases is not None and leases.source_status(rec) is not None:
+            prior[sid] = rec
+        else:
+            sources.pop(sid)
     limit = int(policy.get("adaptive_registry_limit", pf.DEFAULT_REGISTRY_LIMIT))
-    added = 0
+    replacements = {}
     for src in desired:
+        sid = pf._plan_source_id(sources, src["kind"], src["url"], wid, version, leases,
+                                 lease_goal=lease_goal)
         ok = pf.registry_add(
             registry,
             kind=src["kind"],
@@ -664,21 +735,22 @@ def ensure_adaptive_sources(
                                            policy.get("discovery_cadence_minutes", 360))),
             limit=limit,
             generic_opt_in=False,
+            leases=leases, source_id=sid, lease_goal=lease_goal,
         )
         if not ok:
             continue
-        sid = pf._source_id(src["kind"], src["url"])
-        rec = registry["sources"].get(sid)
+        rec = sources.get(sid)
         if isinstance(rec, dict):
             rec["watch_id"] = wid
-            rec["plan_version"] = int(plan.get("watch_version", 0) or 0)
+            rec["plan_version"] = version
             rec["scope"] = src["scope"]
             # Explicit origin label so ordinary packet evidence can distinguish
             # an inferred discovery from a user-requested watch.
             rec["origin"] = str(plan.get("origin") or "")
-            added += 1
+            replacements[sid] = rec
+    pf._supersede_sources(prior, replacements)
     registry["updated_at"] = now.isoformat()
-    return added
+    return len(replacements)
 
 
 # --------------------------------------------------------------------------- #
@@ -722,8 +794,8 @@ def _due(rec: dict[str, Any], now: datetime) -> bool:
     return pf._age_minutes(now, last) >= int(rec.get("cadence_minutes") or 1)
 
 
-def purge_watch_evidence(store: Any, watch_id: str) -> int:
-    """Remove all adaptive registry/coverage evidence for one watch id.
+def purge_watch_evidence(store: Any, watch_id: str, *, leases=None, goal=None) -> int:
+    """Remove legacy evidence for one watch, preserving lease-managed history.
 
     Called on stop/forget and lazily for expired watches, so a retired watch can
     never replay or inject obsolete evidence. Touches only the isolated adaptive
@@ -731,6 +803,13 @@ def purge_watch_evidence(store: Any, watch_id: str) -> int:
     """
     wid = str(watch_id)
     registry = load_adaptive_registry(store)
+    if leases is None:
+        leases = LeaseSelection(store, store.clock.now())
+    if leases.goal_status(goal) is not None or any(
+        rec.get("watch_id") == wid and leases.source_status(rec) is not None
+        for rec in registry["sources"].values()
+    ):
+        return 0
     removed = 0
     for sid in [key for key, rec in registry.get("sources", {}).items()
                 if str(rec.get("watch_id") or "") == wid]:
@@ -753,7 +832,8 @@ def purge_watch_evidence(store: Any, watch_id: str) -> int:
     return removed
 
 
-def purge_inactive_inferred_evidence(store: Any, data: dict[str, Any]) -> list[str]:
+def purge_inactive_inferred_evidence(store: Any, data: dict[str, Any], *,
+                                    lease_status=None, leases=None) -> list[str]:
     """Purge evidence a goal may no longer legitimately acquire with.
 
     Expired, revoked and superseded goals must not leave cached evidence behind.
@@ -767,11 +847,13 @@ def purge_inactive_inferred_evidence(store: Any, data: dict[str, Any]) -> list[s
     for gid, goal in list(data.get("goals", {}).items()):
         if not isinstance(goal, dict):
             continue
+        if lease_status is not None and lease_status(goal) is not None:
+            continue
         if str(goal.get("status")) == "active":
             if goal.get("preference_blocked"):
                 # Purge once per blocking episode; keep the goal active.
                 if not goal.get("preference_purged"):
-                    purge_watch_evidence(store, str(gid))
+                    purge_watch_evidence(store, str(gid), leases=leases, goal=goal["public_topic"])
                     goal["preference_purged"] = True
                     purged.append(str(gid))
             else:
@@ -780,7 +862,7 @@ def purge_inactive_inferred_evidence(store: Any, data: dict[str, Any]) -> list[s
             continue
         if goal.get("evidence_purged"):
             continue
-        purge_watch_evidence(store, str(gid))
+        purge_watch_evidence(store, str(gid), leases=leases, goal=goal["public_topic"])
         goal["evidence_purged"] = True
         purged.append(str(gid))
     return purged
@@ -966,11 +1048,22 @@ def collect_adaptive(
             return _empty_summary("busy", "watch store locked by another writer")
 
         data = load_watchstore(store, strict=True)
-        # Retired (stopped/expired) watches never replay or inject evidence.
-        for wid, watch in list(data.get("watches", {}).items()):
-            if watch_is_retired(watch, now):
-                purge_watch_evidence(store, wid)
+        leases = LeaseSelection(store, now)
+        active = _sweep_watches(store, data, now, load_adaptive_registry(store), leases)
+        registry = load_adaptive_registry(store)
+        records = registry["sources"]
         coverage = load_coverage(store)
+        for row in data["watches"].values():
+            bind_watch_pin(row, records, leases)
+        if leases.pins:
+            from .interestproposal import load_inferred_registry
+
+            for row in load_inferred_registry(store)["goals"].values():
+                if isinstance(row, dict):
+                    bind_watch_pin(row, records, leases)
+
+        def lease_status(row):
+            return watch_lease_status(row, records, leases)
 
         inferred_goal = False
         interest_goal = False
@@ -985,7 +1078,8 @@ def collect_adaptive(
                 from . import interestproposal as ip
                 idata = ip.load_inferred_registry(store, strict=True)
                 current = idata.get("goals", {}).get(watch_id)
-                if (not isinstance(current, dict) or not ip.goal_is_active(current, now)
+                if (not isinstance(current, dict)
+                        or not ip.goal_is_active(current, now, lease_active=lease_status(current))
                         or int(current.get("version", 0) or 0)
                         != int((prepared.get("watch") or {}).get("version", 0) or 0)):
                     return _empty_summary("deferred", "inferred goal changed between planning and acquisition")
@@ -1005,6 +1099,7 @@ def collect_adaptive(
                 topic = str(prepared_watch.get("public_topic") or "")
                 if (not plan or prepared_watch.get("origin") != "approved_interest"
                         or prepared_watch.get("id") != watch_id
+                        or lease_status(prepared_watch) is False
                         or topic not in approved_interest_targets(policy)):
                     return _empty_summary("deferred", "approved interest changed between planning and acquisition")
                 watch = prepared_watch
@@ -1014,13 +1109,14 @@ def collect_adaptive(
                 current = data.get("watches", {}).get(watch_id)
                 # A user edit/retirement between planning and acquisition must fail
                 # closed rather than fetch a stale plan or resurrect a stopped watch.
-                if (not isinstance(current, dict) or watch_is_retired(current, now)
+                status = lease_status(current) if isinstance(current, dict) else None
+                if (not isinstance(current, dict) or watch_is_retired(current, now, lease_active=status)
+                        or (status is not None and not watch_is_active(current, now, lease_active=status))
                         or int(current.get("version", 0) or 0)
                         != int((prepared.get("watch") or {}).get("version", 0) or 0)):
                     return _empty_summary("deferred", "watch changed between planning and acquisition")
                 watch = current
         else:
-            active = sorted(active_watches(data, now), key=lambda w: str(w.get("id")))
             from .interest_feedback import filter_watches
             active = filter_watches(active, policy, now)
             inferred = None
@@ -1041,7 +1137,10 @@ def collect_adaptive(
                 from . import interestproposal as ip
                 idata = ip.load_inferred_registry(store, strict=True)
                 current = idata.get("goals", {}).get(watch_id)
-                if (not isinstance(current, dict) or not ip.goal_is_active(current, now)
+                registry = load_adaptive_registry(store)
+                records = registry["sources"]
+                if (not isinstance(current, dict)
+                        or not ip.goal_is_active(current, now, lease_active=lease_status(current))
                         or int(current.get("version", 0) or 0)
                         != int((prepared.get("watch") or {}).get("version", 0) or 0)):
                     return _empty_summary("deferred", "inferred goal changed between planning and acquisition")
@@ -1082,7 +1181,19 @@ def collect_adaptive(
             # closed here too.
             return _empty_summary("deferred", "watch blocked by preference")
 
-        registry = load_adaptive_registry(store)
+        goal_key = leases.goal_key(watch.get("public_topic"))
+        lease_goal = goal_key if goal_key in leases.pins else ""
+        managed_watch = lease_status(watch) is not None
+        goal_urls = leases.goal_urls.get(goal_key, ())
+        protected_coverage = {wid for wid, row in data["watches"].items()
+                              if lease_status(row) is not None}
+        protected_coverage.update(rec.get("watch_id") for rec in records.values()
+                                  if leases.source_status(rec) is not None)
+
+        def belongs_to_watch(rec):
+            return (str(rec.get("watch_id") or "") == watch_id
+                    or (rec.get("url") in goal_urls and leases.urls.get(rec["url"]) is True))
+
         sources_out: list[dict[str, Any]] = []
         raw_results: list[SourceResult] = []
         planned_desc = {
@@ -1102,7 +1213,10 @@ def collect_adaptive(
         # A plan with NO query is never successful coverage, even when the scope
         # is nominally supported: persist an explicit unsupported/skipped status
         # instead of a healthy ``ok`` with an empty count.
-        if not is_supported_scope(scope) or not plan.get("queries"):
+        unsupported = not is_supported_scope(scope) or not plan.get("queries")
+        has_leased_route = any(belongs_to_watch(rec)
+                               and leases.urls.get(rec.get("url")) is True for rec in records.values())
+        if unsupported and not has_leased_route:
             reason = unsupported_reason or (
                 f"scope {scope!r} has no supported public route"
                 if not is_supported_scope(scope) else "plan produced no query")
@@ -1115,13 +1229,14 @@ def collect_adaptive(
             save_adaptive_registry(store, registry)
             if not inferred_goal:
                 save_watchstore(store, data)
-            _record_coverage(coverage, now, watch_id, planned_desc, sources_out)
+            _record_coverage(coverage, now, watch_id, planned_desc, sources_out,
+                             managed=managed_watch, protected=protected_coverage)
             store.save(ADAPTIVE_COVERAGE, coverage)
             if inferred_goal:
                 from . import interestproposal as ip
                 idata = ip.load_inferred_registry(store, strict=True)
                 stored = idata.get("goals", {}).get(watch_id)
-                if isinstance(stored, dict) and ip.goal_is_active(stored, now):
+                if isinstance(stored, dict) and ip.goal_is_active(stored, now, lease_active=lease_status(stored)):
                     ip.note_attempt(stored, sources_out, policy, now)
                     ip.save_inferred_registry(store, idata)
             return {"status": "unsupported", "reason": reason,
@@ -1133,14 +1248,16 @@ def collect_adaptive(
                     "origin": ("inferred" if inferred_goal else
                                "approved_interest" if interest_goal else "explicit")}
 
-        ensure_adaptive_sources(registry, plan, policy, now)
+        if not unsupported:
+            ensure_adaptive_sources(registry, plan, policy, now, leases=leases, lease_goal=lease_goal)
 
         # Broad public discovery (opt-in, default OFF). Only run when a bridge is
         # injected AND policy enables it, so the default adaptive path is
         # byte-for-byte the existing GitHub/Reddit route. A healthy-empty,
         # unsupported or rate-limited backend registers NOTHING.
         discovery = None
-        if search_bridge is not None and bool(policy.get("adaptive_broad_discovery_enabled", False)):
+        if (not unsupported and search_bridge is not None
+                and bool(policy.get("adaptive_broad_discovery_enabled", False))):
             from .discovery import discover_public_sources, ensure_discovered_sources
             from .searchbridge import NativeSearchBridge
             if isinstance(search_bridge, NativeSearchBridge):
@@ -1149,20 +1266,29 @@ def collect_adaptive(
                 search_bridge.bind_watch(
                     watch_id,
                     int(plan.get("watch_version") or watch.get("version") or 1),
-                    str(plan.get("privacy_revision") or plan.get("context_revision") or ""))
+                    str(plan.get("privacy_revision") or plan.get("context_revision") or ""),
+                    preserve_history=managed_watch)
 
             try:
                 found, discovery = discover_public_sources(
                     plan, policy, search_bridge, budget=search_budget,
-                    resolver=resolver, now=now, overall_budget=overall_budget)
+                    resolver=resolver, now=now, overall_budget=overall_budget, leases=leases)
             except Exception as exc:  # noqa: BLE001 - discovery never breaks the run
                 found, discovery = [], {"status": "failed", "reason": "discovery error",
                                         "discovered": 0, "outcomes": [], "sources": []}
-            ensure_discovered_sources(registry, plan, found, policy, now, resolver=resolver)
+            ensure_discovered_sources(registry, plan, found, policy, now, resolver=resolver,
+                                      leases=leases, lease_goal=lease_goal)
             planned_desc["discovery"] = discovery
 
-        live = [rec for rec in registry["sources"].values()
-                if str(rec.get("watch_id") or "") == watch_id and not rec.get("parked")]
+        live = leases.eligible_sources(
+            rec for rec in records.values() if belongs_to_watch(rec)
+            and (not unsupported or leases.urls.get(rec.get("url")) is True))
+
+        def coverage_row(rec, result, *, status, reason=""):
+            row = _coverage_row(rec, result, status=status, reason=reason)
+            if leases.source_status(rec) is not None:
+                row["source_id"] = rec["id"]
+            return row
         due = [rec for rec in live if _due(rec, now)]
         per_run = max(1, int(policy.get("adaptive_fetch_max_sources_per_run", 2)))
         if attempt_ledger is not None:
@@ -1218,20 +1344,20 @@ def collect_adaptive(
             if result.attempted is False:
                 # Cadence/cooldown/reddit/transport/budget skips are examination
                 # progress, NEVER a charged source attempt.
-                sources_out.append(_coverage_row(rec, result, status=""))
+                sources_out.append(coverage_row(rec, result, status=""))
                 raw_results.append(result)
                 continue
             if attempt_ledger is not None:
                 attempt_ledger.take(1, path="adaptive")
             actual += 1
-            sources_out.append(_coverage_row(rec, result, status=""))
+            sources_out.append(coverage_row(rec, result, status=""))
             raw_results.append(result)
         last_key = (pf._record_key(ordered[examined - 1])
                     if examined and ordered else None)
         advance_adaptive_feed_cursor(registry, watch_id, len(due), examined,
                                      last_key=last_key)
         for rec in ordered[examined:]:
-            row = _coverage_row(rec, None, status="skipped",
+            row = coverage_row(rec, None, status="skipped",
                                 reason=("budget deferred before attempt" if budget_deferred
                                         else "deferred by per-run cap"))
             sources_out.append(row)
@@ -1257,12 +1383,12 @@ def collect_adaptive(
             active_ids: set[str] = set()
             from .interest_feedback import watch_allowed
             for wid, row in data.get("watches", {}).items():
-                if (isinstance(row, dict) and watch_is_active(row, now)
+                if (isinstance(row, dict) and watch_is_active(row, now, lease_active=lease_status(row))
                         and watch_allowed(row, policy, now)):
                     active_ids.add(str(wid))
             idata = _ip.load_inferred_registry(store, strict=False)
             for gid, goal in (idata.get("goals") or {}).items():
-                if isinstance(goal, dict) and _ip.goal_is_active(goal, now):
+                if isinstance(goal, dict) and _ip.goal_is_active(goal, now, lease_active=lease_status(goal)):
                     if watch_allowed(_ip.goal_to_watch(goal), policy, now):
                         active_ids.add(str(gid))
 
@@ -1308,11 +1434,12 @@ def collect_adaptive(
                 max_probes=int(policy.get("source_replacement_max_probes_per_cycle", 1)),
                 origin="adaptive",
                 watch_active=lambda wid: (not wid) or wid in active_ids,
-                context=context, privacy_verifier=privacy_verifier)
+                context=context, privacy_verifier=privacy_verifier, leases=leases)
 
         retention_minutes = int(policy.get("public_findings_retention_days", 30)) * 24 * 60
         for rec in registry["sources"].values():
-            if rec.get("cache_at") and pf._age_minutes(now, rec["cache_at"]) > retention_minutes:
+            if (leases.source_status(rec) is None and rec.get("cache_at")
+                    and pf._age_minutes(now, rec["cache_at"]) > retention_minutes):
                 rec["cache_items"] = []
                 rec["cache_at"] = ""
         # Persist/clear per-URL failure state AFTER the fetch phase so a failing
@@ -1320,7 +1447,7 @@ def collect_adaptive(
         # and a healthy fetch clears it. Isolated adaptive registry only.
         try:
             from .discovery import note_discovered_failure_state
-            note_discovered_failure_state(registry, now)
+            note_discovered_failure_state(registry, now, leases=leases)
         except Exception:  # noqa: BLE001 - bookkeeping never breaks a run
             pass
         save_adaptive_registry(store, registry)
@@ -1329,12 +1456,14 @@ def collect_adaptive(
             from . import interestproposal as ip
             idata = ip.load_inferred_registry(store, strict=True)
             stored = idata.get("goals", {}).get(watch_id)
-            if isinstance(stored, dict) and ip.goal_is_active(stored, now):
+            if ((sources_out or not managed_watch) and isinstance(stored, dict)
+                    and ip.goal_is_active(stored, now, lease_active=lease_status(stored))):
                 ip.note_attempt(stored, sources_out, policy, now)
                 ip.save_inferred_registry(store, idata)
         else:
             save_watchstore(store, data)
-        _record_coverage(coverage, now, watch_id, planned_desc, sources_out)
+        _record_coverage(coverage, now, watch_id, planned_desc, sources_out,
+                         managed=lease_status(watch) is not None, protected=protected_coverage)
         store.save(ADAPTIVE_COVERAGE, coverage)
         counts: dict[str, int] = {}
         for row in sources_out:
@@ -1351,8 +1480,11 @@ def collect_adaptive(
 
 def _record_coverage(
     coverage: dict[str, Any], now: datetime, watch_id: str,
-    planned: dict[str, Any], sources: list[dict[str, Any]],
+    planned: dict[str, Any], sources: list[dict[str, Any]], *,
+    managed: bool = False, protected=(),
 ) -> None:
+    watches = coverage.setdefault("watches", {})
+    previous = watches.get(watch_id, {})
     entry = {
         "plan_version": planned.get("plan_version"),
         "scope": planned.get("scope"),
@@ -1365,11 +1497,23 @@ def _record_coverage(
         "coverage_status": _coverage_status(sources),
         "sources": sources,
     }
-    coverage.setdefault("watches", {})[watch_id] = entry
-    keys = list(coverage["watches"].keys())
-    if len(keys) > MAX_COVERAGE_WATCHES:
-        for stale in keys[:-MAX_COVERAGE_WATCHES]:
-            coverage["watches"].pop(stale, None)
+    if managed:
+        entry["lease_managed"] = True
+        observed = {row.get("source_id") for row in sources if row.get("source_id")}
+        descriptors = {(row.get("kind"), row.get("host"), row.get("interest")) for row in sources}
+        retained = []
+        for row in previous.get("sources", []):
+            sid = row.get("source_id")
+            if sid:
+                if sid not in observed:
+                    retained.append(row)
+            elif (row.get("kind"), row.get("host"), row.get("interest")) not in descriptors:
+                retained.append(row)
+        entry["sources"] = sources + retained
+    watches[watch_id] = entry
+    legacy = [wid for wid, row in watches.items() if wid not in protected and not row.get("lease_managed")]
+    for stale in legacy[:-MAX_COVERAGE_WATCHES]:
+        watches.pop(stale)
     coverage["updated_at"] = now.isoformat()
 
 

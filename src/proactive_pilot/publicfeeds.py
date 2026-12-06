@@ -2114,6 +2114,74 @@ def _source_id(kind: str, url: str) -> str:
     return f"{kind}:{digest}"
 
 
+def _plan_source_id(sources, kind, url, watch_id, version, leases, *, lease_goal=""):
+    sid = _source_id(kind, url)
+    existing = sources.get(sid)
+    if existing is None or leases is None or (
+        leases.source_status(existing) is None
+        and leases.source_status({"url": url, "lease_goal": lease_goal}) is None
+    ):
+        return sid
+    if (existing.get("watch_id") == watch_id and existing.get("plan_version") == version
+            and not existing.get("superseded_by")):
+        return sid
+    prefix = f"{sid}:{watch_id}:{version}"
+    sid = prefix
+    generation = 1
+    while sid in sources and sources[sid].get("superseded_by"):
+        generation += 1
+        sid = f"{prefix}:{generation}"
+    return sid
+
+
+def _supersede_sources(prior, replacements):
+    for sid, old in prior.items():
+        if not replacements or sid in replacements or old.get("superseded_by"):
+            continue
+        new_sid, new = min(replacements.items(), key=lambda pair: (
+            pair[1].get("url") != old.get("url"), pair[1].get("kind") != old.get("kind")))
+        old["superseded_by"] = new_sid
+        predecessors = new.setdefault("supersedes", [])
+        if sid not in predecessors:
+            predecessors.append(sid)
+
+
+def _reserve_registry_slot(registry, record, limit, now, leases, *, rotate_legacy=True):
+    """Lapsed rows keep their identity and evidence outside the live capacity."""
+    live = []
+    managed_urls = set()
+    lease_managed = False
+    incoming_status = leases.source_status(record) if leases is not None else None
+    for key, existing in registry["sources"].items():
+        if not isinstance(existing, dict):
+            continue
+        status = leases.source_status(existing) if leases is not None else None
+        lease_managed |= status is not None
+        eligible = (leases.source_eligible(existing) if leases is not None
+                    else not existing.get("parked"))
+        if not eligible:
+            continue
+        if status is True and existing.get("url") in managed_urls:
+            continue
+        if status is True:
+            managed_urls.add(existing.get("url"))
+        live.append((key, existing))
+    if (len(live) < max(1, int(limit))
+            or (incoming_status is True and record.get("url") in managed_urls)):
+        return True
+    if lease_managed or incoming_status is not None:
+        registry.setdefault("capacity_diagnostic", f"{now.isoformat()} registry full: no lapsed slot")
+        return False
+    if rotate_legacy:
+        candidates = [(key, rec) for key, rec in live
+                      if rec.get("auto_added") and not rec.get("seed")]
+        if candidates:
+            oldest = min(candidates, key=lambda kv: str(kv[1].get("added_at", "")))[0]
+            registry["sources"].pop(oldest)
+            return True
+    return False
+
+
 def registry_add(
     registry: dict[str, Any],
     *,
@@ -2127,8 +2195,11 @@ def registry_add(
     auto_added: bool = True,
     limit: int = DEFAULT_REGISTRY_LIMIT,
     generic_opt_in: bool = False,
+    leases=None,
+    source_id: str | None = None,
+    lease_goal: str = "",
 ) -> bool:
-    """Add a validated public source, rotating out the oldest auto-added one.
+    """Add a validated public source within the registry's live capacity.
 
     Only public Reddit/GitHub feeds are auto-added by default. Generic websites
     require an explicit policy opt-in. Returns False when rejected.
@@ -2140,23 +2211,10 @@ def registry_add(
     host = canonical_host(urllib.parse.urlsplit(url).hostname or "")
     if not auto_added_ok(host, generic_opt_in=generic_opt_in):
         return False
-    sid = _source_id(kind, url)
+    sid = source_id or _source_id(kind, url)
     if sid in registry["sources"]:
         return True
-    live_count = sum(1 for rec in registry["sources"].values()
-                     if isinstance(rec, dict) and not rec.get("parked"))
-    if live_count >= max(1, int(limit)):
-        # Rotate: drop the oldest non-seed auto-added source, if any. Parked
-        # lineage records never count toward capacity and are never removed.
-        candidates = [
-            (key, rec) for key, rec in registry["sources"].items()
-            if rec.get("auto_added") and not rec.get("seed") and not rec.get("parked")
-        ]
-        if not candidates:
-            return False
-        oldest = min(candidates, key=lambda kv: str(kv[1].get("added_at", "")))[0]
-        registry["sources"].pop(oldest, None)
-    registry["sources"][sid] = {
+    record = {
         "id": sid,
         "kind": kind,
         "url": url,
@@ -2174,6 +2232,11 @@ def registry_add(
         "cache_items": [],
         "failures": 0,
     }
+    if lease_goal:
+        record["lease_goal"] = lease_goal
+    if not _reserve_registry_slot(registry, record, limit, now, leases):
+        return False
+    registry["sources"][sid] = record
     return True
 
 
@@ -2186,7 +2249,8 @@ def auto_added_ok(host: str, *, generic_opt_in: bool = False) -> bool:
     return bool(generic_opt_in)
 
 
-def ensure_seed_sources(registry: dict[str, Any], policy: dict[str, Any], now: datetime) -> None:
+def ensure_seed_sources(registry: dict[str, Any], policy: dict[str, Any], now: datetime,
+                        *, leases=None) -> None:
     """Install policy-declared seeds. Seeds are provenance-labelled/tentative."""
     for seed in list(policy.get("feed_seed_sources", []))[:12]:
         if not isinstance(seed, dict):
@@ -2203,6 +2267,7 @@ def ensure_seed_sources(registry: dict[str, Any], policy: dict[str, Any], now: d
             auto_added=False,
             limit=int(policy.get("max_public_registry", DEFAULT_REGISTRY_LIMIT)),
             generic_opt_in=bool(policy.get("generic_websites_opt_in", False)),
+            leases=leases,
         )
         sid = _source_id(str(seed.get("kind") or "rss"), str(seed.get("url") or ""))
         if sid in registry["sources"]:
@@ -2211,7 +2276,8 @@ def ensure_seed_sources(registry: dict[str, Any], policy: dict[str, Any], now: d
 
 
 def ensure_discovery_sources(
-    registry: dict[str, Any], topics: list[str], policy: dict[str, Any], now: datetime
+    registry: dict[str, Any], topics: list[str], policy: dict[str, Any], now: datetime,
+    *, leases=None,
 ) -> None:
     """Rotate in bounded Reddit/GitHub public search feeds for sanitized topics."""
     cap = int(policy.get("discovery_topics_cap", 4))
@@ -2230,6 +2296,7 @@ def ensure_discovery_sources(
             cadence_minutes=max(REDDIT_CADENCE_MINUTES, cadence),
             limit=int(policy.get("max_public_registry", DEFAULT_REGISTRY_LIMIT)),
             generic_opt_in=False,
+            leases=leases,
         )
         registry_add(
             registry,
@@ -2241,6 +2308,7 @@ def ensure_discovery_sources(
             cadence_minutes=max(60, cadence),
             limit=int(policy.get("max_public_registry", DEFAULT_REGISTRY_LIMIT)),
             generic_opt_in=False,
+            leases=leases,
         )
 
 
@@ -2850,13 +2918,19 @@ def collect_public_feeds(
         from .publictransport import PinnedHTTPSTransport
         fetcher = PinnedHTTPSTransport().fetch
     registry = load_registry(store)
+    from .leases import LeaseSelection
+
+    leases = LeaseSelection(store, now)
     before = copy.deepcopy(registry)
-    ensure_seed_sources(registry, policy, now)
+    ensure_seed_sources(registry, policy, now, leases=leases)
     topics = discover_topics(context, max_topics=int(policy.get("discovery_topics_cap", 4)))
-    ensure_discovery_sources(registry, topics, policy, now)
+    ensure_discovery_sources(registry, topics, policy, now, leases=leases)
     limit = int(policy.get("max_public_registry", DEFAULT_REGISTRY_LIMIT))
-    sources = [rec for rec in registry["sources"].values()
-               if not rec.get("parked")][:limit]
+    sources = leases.eligible_sources(registry["sources"].values())
+    # A revival can put the persisted registry over its admission limit. All
+    # admitted live routes still rotate under the existing per-cycle budget.
+    if not any(leases.source_status(rec) is True for rec in sources):
+        sources = sources[:limit]
 
     # Only sources whose cadence has elapsed are "due"; rotate across them.
     due: list[dict[str, Any]] = []
@@ -2980,7 +3054,8 @@ def collect_public_feeds(
     # Registered-feed cache is retained at most public_findings_retention_days.
     retention_minutes = int(policy.get("public_findings_retention_days", 30)) * 24 * 60
     for rec in registry["sources"].values():
-        if rec.get("cache_at") and _age_minutes(now, rec["cache_at"]) > retention_minutes:
+        if (leases.source_status(rec) is None and rec.get("cache_at")
+                and _age_minutes(now, rec["cache_at"]) > retention_minutes):
             rec["cache_items"] = []
             rec["cache_at"] = ""
     # Scheduled public maintenance seam: a persistently defective ordinary
@@ -3034,7 +3109,7 @@ def collect_public_feeds(
             resolver=resolver, can_attempt=_can_attempt,
             max_probes=int(policy.get("source_replacement_max_probes_per_cycle", 1)),
             origin="ordinary", context=maintenance_context,
-            privacy_verifier=maintenance_privacy_verifier)
+            privacy_verifier=maintenance_privacy_verifier, leases=leases)
     # A pure deferral (no seed/discovery/attempt/cursor/maintenance change) must
     # not rewrite the registry or churn ``updated_at``. Real state changes still
     # save normally, including safety/maintenance adoption updates.

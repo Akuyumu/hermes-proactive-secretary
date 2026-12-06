@@ -16,7 +16,8 @@ Safeguards:
   prove the absence of all PII.
 - Revision is explicit: a change bumps the watch ``version`` and clears the
   cached plan so the next planning pass supersedes the old queries.
-- ``stop`` and ``expiry`` and an active snooze prevent any adaptive read.
+- Stop and snooze prevent adaptive reads for that watch. Legacy watches also
+  stop at expiry, while leased watches use the effective lease status.
 """
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ def empty_watchstore() -> dict[str, Any]:
     }
 
 
-_WATCH_STATUSES = {"active", "stopped"}
+_WATCH_STATUSES = {"active", "dormant", "stopped"}
 _WATCH_DATETIME_FIELDS = ("created_at", "updated_at", "expiry", "snoozed_until", "plan_at")
 _WATCH_REQUIRED_TYPES: tuple[tuple[str, type], ...] = (
     ("id", str),
@@ -245,23 +246,24 @@ def _watch_is_snoozed(watch: dict[str, Any], now: datetime) -> bool:
         return True  # malformed snooze fails closed
 
 
-def watch_is_active(watch: dict[str, Any], now: datetime) -> bool:
-    return (
-        str(watch.get("status") or "") == "active"
-        and not _watch_is_expired(watch, now)
-        and not _watch_is_snoozed(watch, now)
-    )
+def watch_is_active(watch: dict[str, Any], now: datetime, *, lease_active=None) -> bool:
+    status = watch.get("status")
+    if _watch_is_snoozed(watch, now):
+        return False
+    if lease_active is not None:
+        return lease_active and status in {"active", "dormant"}
+    return status == "active" and not _watch_is_expired(watch, now)
 
 
-def watch_is_retired(watch: dict[str, Any], now: datetime) -> bool:
-    """True when a watch is permanently retired (stopped or expired).
+def watch_is_retired(watch: dict[str, Any], now: datetime, *, lease_active=None) -> bool:
+    """True when a watch is stopped or its unmanaged expiry has elapsed.
 
     A merely snoozed watch is NOT retired: snooze is reversible, so its evidence
     must be preserved. Retired watches must never have their evidence replayed.
     """
     if str(watch.get("status") or "") == "stopped":
         return True
-    return _watch_is_expired(watch, now)
+    return lease_active is None and watch.get("status") != "dormant" and _watch_is_expired(watch, now)
 
 
 def active_watches(data: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
@@ -362,14 +364,16 @@ def change_watch(
     return watch
 
 
-def stop_watch(data: dict[str, Any], watch_id: str, *, now: datetime) -> dict[str, Any]:
+def stop_watch(data: dict[str, Any], watch_id: str, *, now: datetime,
+               preserve_plan: bool = False) -> dict[str, Any]:
     watch = data.get("watches", {}).get(str(watch_id))
     if not isinstance(watch, dict):
         raise WatchError(f"no watch with id {watch_id!r}")
     watch["status"] = "stopped"
-    watch["plan"] = None
-    watch["plan_version"] = 0
-    watch["plan_at"] = ""
+    if not preserve_plan:
+        watch["plan"] = None
+        watch["plan_version"] = 0
+        watch["plan_at"] = ""
     watch["updated_at"] = now.isoformat()
     data["updated_at"] = now.isoformat()
     data["version"] = int(data.get("version", 0)) + 1
@@ -418,8 +422,22 @@ def forget_watch(data: dict[str, Any], watch_id: str, *, now: datetime) -> dict[
 def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: bool = True) -> dict[str, Any]:
     """Load, mutate under the shared lock, persist. Fail closed on bad input."""
     name = str(action.get("action") or "")
+    managed = False
+    pinned_registry = None
 
     def _mutate(data: dict[str, Any]) -> Any:
+        nonlocal managed, pinned_registry
+        if name in {"change", "stop", "forget"}:
+            from .adaptive import bind_watch_pin, load_adaptive_registry, watch_lease_status
+            from .leases import LeaseSelection
+
+            current = data["watches"].get(str(action.get("id", "")))
+            if current is not None:
+                leases = LeaseSelection(store, now)
+                registry = load_adaptive_registry(store)
+                if bind_watch_pin(current, registry["sources"], leases):
+                    pinned_registry = registry
+                managed = watch_lease_status(current, registry["sources"], leases) is not None
         if name == "add":
             return add_watch(
                 data,
@@ -442,8 +460,9 @@ def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: boo
             if action.get("provenance"):
                 kwargs["provenance"] = action.get("provenance")
             return change_watch(data, action.get("id", ""), now=now, **kwargs)
-        if name == "stop":
-            return stop_watch(data, action.get("id", ""), now=now)
+        if name in {"stop", "forget"}:
+            if name == "stop" or managed:
+                return stop_watch(data, action.get("id", ""), now=now, preserve_plan=managed)
         if name == "snooze":
             return snooze_watch(data, action.get("id", ""), until=action.get("until", ""),
                                 minutes=action.get("minutes"), now=now)
@@ -454,6 +473,10 @@ def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: boo
         raise WatchError(f"unknown watch action: {name!r}")
 
     def _persist(data: dict[str, Any], result_watch: Any) -> None:
+        if pinned_registry is not None:
+            from .adaptive import save_adaptive_registry
+
+            save_adaptive_registry(store, pinned_registry)
         save_watchstore(store, data)
         if name in {"stop", "forget"}:
             from .discovery_search import SearchInputError
@@ -473,9 +496,7 @@ def apply_action(store: Any, action: dict[str, Any], now: datetime, *, lock: boo
                     "Watch saved but source leases could not be updated (%s)", type(exc).__name__)
 
     def _retire(action_name: str, result_watch: Any) -> None:
-        # A retired watch must not leave stale adaptive evidence/cache behind
-        # that a later run could replay. Removal happens only for stop/forget.
-        if action_name not in {"stop", "forget"}:
+        if action_name not in {"stop", "forget"} or managed:
             return
         wid = str((result_watch or {}).get("id") if isinstance(result_watch, dict)
                   else action.get("id") or "")

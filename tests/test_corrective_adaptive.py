@@ -11,7 +11,7 @@ no private/live source, no production model, no message is sent. Covers:
     (github is never silently retargeted; news/general web stay unsupported).
  4. a criteria-only revision changes the next acquisition even in the
     deterministic fallback.
- 5. retirement (stop/expiry) purges obsolete adaptive evidence.
+ 5. legacy retirement (stop/expiry) purges obsolete adaptive evidence.
  6. the disabled-by-default production hook yields real candidates only when
     explicitly enabled and drops retired candidates when the watch changes.
 """
@@ -290,18 +290,21 @@ class RetirementTests(unittest.TestCase):
             self.assertEqual(summary["status"], "no_active_watch")
             self.assertEqual(fetcher.calls, [])
 
-    def test_expiry_purges_evidence(self):
+    def test_legacy_expiry_purges_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = _store(tmp)
             watch = _add(store, "quantum networking",
                          expires_at=(NOW + timedelta(hours=1)).isoformat())
             self._seed_sources(store, watch)
             later = SeededClock((NOW + timedelta(hours=2)).isoformat())
-            collect_adaptive(_policy(), later, store=store,
-                             planner=FakePlanner(_plan()), fetcher=FixtureFetcher({}))
+            fetcher = FixtureFetcher({})
+            summary = collect_adaptive(_policy(), later, store=store,
+                                       planner=FakePlanner(_plan()), fetcher=fetcher)
             registry = load_adaptive_registry(store)
             self.assertFalse([r for r in registry["sources"].values()
                               if r.get("watch_id") == watch["id"]])
+            self.assertEqual(summary["status"], "no_active_watch")
+            self.assertEqual(fetcher.calls, [])
 
     def test_forget_purges_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
