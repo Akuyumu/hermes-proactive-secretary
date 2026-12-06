@@ -16,6 +16,23 @@ A suppression decision prevents an emission; it never rewrites history or
 fabricates a delivery. Ambiguous emission remains terminal for that artifact and
 is not blindly retried.
 
+## Where notices land
+
+`notification.destination` accepts four kinds of delivery target:
+
+- **local** (or empty): record only; nothing leaves the profile.
+- **chat**: one ordinary platform target such as `telegram:<chat_id>`.
+- **bot-chat**: Hermes's canonical Bot Chat for this profile (`bot-chat`) or
+  another local profile (`bot-chat:<profile>`). Delivery is an incoming message
+  that the bot answers, so replies continue in that chat. It needs the target
+  profile's gateway running and costs one receiving agent turn per delivery. A
+  queued job is not a delivered message.
+- **composed**: a comma-separated list of targets, for example
+  `bot-chat,telegram:<chat_id>`.
+
+Entering a target does not verify it; the first real delivery is the proof.
+Changing the destination does not retarget a notice that is already queued.
+
 ## Readiness notices
 
 A queued preparation artifact is not itself a notification. The notice must give
@@ -94,11 +111,14 @@ text is actually handed to the delivery boundary; blocked, suppressed,
 queued-but-unemitted and diagnostic paths record nothing. The delivered message
 is byte-identical with or without the ledger.
 
-The `pre_llm_call` hook never injects notice text. The host passes no chat id or
-chat type to that hook, and a single platform value covers both direct messages
-and groups, so injected continuity is deliberately content-free: only a recency
-count, the newest timestamp and the on-demand read surface. The owner can resolve
-an old referent with `hermes secretary deliveries --since <ISO> --limit <n>`.
+A reply in Bot Chat or Telegram continues that conversation. On an eligible later
+turn the `pre_llm_call` hook may carry the bounded emitted-alert references plus
+the short sanitized excerpt of the emitted text already recorded in profile
+state, so the assistant can recognise what it just said. The host still passes no
+chat id or chat type to that hook and a single platform value covers both direct
+messages and groups, so continuity is recency-scoped rather than channel-exact:
+the owner can always resolve an old referent with
+`hermes secretary deliveries --since <ISO> --limit <n>`.
 
 Ledger rows stay `emitted-unconfirmed`. Remembering an emission is not a delivery
 receipt and does not change any delivery gate.

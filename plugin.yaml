@@ -55,9 +55,16 @@ config_schema:
     type: str
     title: Where messages are sent
     description: >-
-      Leave empty to record messages locally without sending them. A chat
-      target can be entered later, but delivery is only confirmed by an
-      explicit canary; entering a target here does not verify it.
+      Optional delivery target. Leave empty or enter local to record notices
+      without sending them. A single chat route uses platform:chat, such as
+      telegram:<chat_id>. Bot Chat uses bot-chat for this profile or
+      bot-chat:<profile> for another local profile; Hermes delivers it as an
+      incoming message the bot answers, so replies continue in that chat. Bot
+      Chat needs the target profile's gateway running and costs one receiving
+      agent turn per delivery; queued is not delivered. Several targets can be
+      composed with commas, for example bot-chat,telegram:<chat_id>. The first
+      real delivery is the proof that this setting works; saving a target does
+      not verify it.
     default: ""
   daily_normal_cap:
     type: str

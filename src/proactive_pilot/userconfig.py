@@ -68,6 +68,66 @@ _CREDENTIAL_KEYS = frozenset({
 # Destination is passed as a fixed ``--deliver`` argv token, so it is bounded to
 # characters that cannot become a shell/argv injection.
 _SAFE_DELIVER = re.compile(r"^[A-Za-z0-9 _:@./+,-]{1,128}$")
+
+
+def destination_kind(dest: Any) -> str:
+    """Classify a delivery destination without validating or rewriting it.
+
+    ``local`` (including an empty value) records only. A single Bot Chat target
+    is ``bot-chat`` whether it names this profile or ``bot-chat:<profile>``. A
+    comma-separated list of targets is ``composed``; every other single target
+    is an ordinary ``chat`` route such as ``telegram:<chat_id>``.
+    """
+    text = dest.strip() if isinstance(dest, str) else ""
+    if not text or text.lower() == "local":
+        return "local"
+    if "," in text:
+        return "composed"
+    lowered = text.lower()
+    if lowered == "bot-chat" or lowered.startswith("bot-chat:"):
+        return "bot-chat"
+    return "chat"
+
+
+def _validate_destination(dest: Any) -> str:
+    """Validate one ``--deliver`` value, keeping the kind in every error."""
+    if dest is None:
+        return ""
+    if not isinstance(dest, str):
+        raise ConfigError(
+            f"notification.destination {dest!r} is not a safe deliver target "
+            "(kind: local, chat, bot-chat or composed)",
+            remedy="use \"local\", a chat target, bot-chat or leave it empty",
+        )
+    text = dest.strip()
+    if not text:
+        return ""
+    kind = destination_kind(text)
+    if any(char.isspace() for char in text):
+        raise ConfigError(
+            f"notification.destination {dest!r} is not a safe deliver target "
+            f"(kind: {kind}; internal whitespace is not allowed)",
+            remedy=("use one target without spaces, e.g. bot-chat, "
+                    "bot-chat:<profile> or telegram:<chat_id>"),
+        )
+    if not _SAFE_DELIVER.fullmatch(text):
+        raise ConfigError(
+            f"notification.destination {dest!r} is not a safe deliver target "
+            f"(kind: {kind})",
+            remedy="use \"local\", a chat target, bot-chat or leave it empty",
+        )
+    for part in text.split(","):
+        lowered = part.strip().lower()
+        if lowered.startswith("bot-chat:") and not lowered.split(":", 1)[1]:
+            raise ConfigError(
+                f"notification.destination {dest!r} is not a safe deliver target "
+                f"(kind: {kind}; bot-chat needs a profile name after ':')",
+                remedy=("use bot-chat for this profile or bot-chat:<profile> "
+                        "for another local profile"),
+            )
+    return text
+
+
 _SAFE_ACCOUNT = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
 _SAFE_CALENDAR = re.compile(r"^[A-Za-z0-9._@:+/-]{1,128}$")
 # Human-facing labels (task list names, public interests): bounded, no control
@@ -359,15 +419,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
             raise ConfigError("notification.notify_address must be a non-empty string")
         base_notif["notify_address"] = address.strip()[:64]
     if "destination" in notif:
-        dest = notif["destination"]
-        if dest is None:
-            dest = ""
-        if not isinstance(dest, str) or (dest and not _SAFE_DELIVER.fullmatch(dest.strip())):
-            raise ConfigError(
-                f"notification.destination {dest!r} is not a safe deliver target",
-                remedy="use \"local\", a chat target, or leave it empty",
-            )
-        base_notif["destination"] = dest.strip()
+        base_notif["destination"] = _validate_destination(notif["destination"])
     base_notif["quiet_start_hour"] = _bounded_int(
         notif.get("quiet_start_hour"), "notification.quiet_start_hour", 0, 23,
         base_notif["quiet_start_hour"])
@@ -1117,6 +1169,9 @@ class LoadedConfig:
             "source": self.source,
             "version": self.version,
             "timezone": self.config["timezone"],
+            "destination": self.config["notification"]["destination"],
+            "destination_kind": destination_kind(
+                self.config["notification"]["destination"]),
             # None is the honest "no deterministic daily ceiling" value; it is
             # never serialised as 0 or restored to a hidden five.
             "daily_normal_cap": self.config["notification"]["daily_normal_cap"],

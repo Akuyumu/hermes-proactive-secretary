@@ -408,7 +408,8 @@ def _owned_jobs(backend: Any = None, *, probe_empty: bool = False) -> dict[str, 
             schedule = portal_schedule(jobs, ownership)
         owned = [{"id": _text(row.get("id"), 80),
                   "name": _text(row.get("name"), 80),
-                  "state": _text(row.get("state"), 32)}
+                  "state": _text(row.get("state"), 32),
+                  "deliver": _text(row.get("deliver"), 128)}
                  for row in classified.get("owned") or []
                  if isinstance(row, dict)][:MAX_LIST]
         for job in jobs:

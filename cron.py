@@ -1325,7 +1325,9 @@ def classify_jobs(jobs: list[dict[str, Any]], ownership: dict[str, Any] | None) 
             )
         by_name = _find_job(jobs, name)
         if by_id is not None:
-            owned.append({"id": _job_id(by_id), "name": name, "state": str(by_id.get("state") or "")})
+            owned.append({"id": _job_id(by_id), "name": name,
+                          "state": str(by_id.get("state") or ""),
+                          "deliver": str(by_id.get("deliver") or "")})
         elif by_name is not None:
             foreign.append({"id": _job_id(by_name), "name": name,
                             "state": str(by_name.get("state") or "")})

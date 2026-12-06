@@ -1097,6 +1097,62 @@ def _job_states() -> dict[str, Any]:
     return classified
 
 
+def _normalized_deliver(value: Any) -> str:
+    """Treat an empty target and ``local`` as the same record-only route."""
+    text = str(value or "").strip()
+    return "local" if not text or text.lower() == "local" else text
+
+
+def _job_delivery_target(owned_jobs: list[dict[str, Any]]) -> str:
+    """Read the effective delivery target from the owned job listing.
+
+    The monitoring job is canonical when present, then the reminder job, and
+    only then the first non-preparation owned row. Preparation is deliberately
+    excluded because its no-agent spec is always local regardless of notices.
+    """
+    rows = [row for row in owned_jobs if isinstance(row, dict)]
+    for preferred in (cron_mod.MONITORING_JOB_NAME, cron_mod.REMINDER_JOB_NAME):
+        for row in rows:
+            if str(row.get("name") or "") == preferred:
+                return _normalized_deliver(row.get("deliver"))
+    for row in rows:
+        if str(row.get("name") or "") != cron_mod.PREPARATION_JOB_NAME:
+            return _normalized_deliver(row.get("deliver"))
+    return ""
+
+
+def _delivery_report(destination: str,
+                     owned_jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare the configured destination with the owned jobs' read-back."""
+    configured = str(destination or "").strip()
+    setting_target = _normalized_deliver(configured)
+    jobs_target = _job_delivery_target(owned_jobs)
+    if not jobs_target:
+        state, in_sync = "no jobs", None
+    elif jobs_target.lower() == setting_target.lower():
+        state, in_sync = "in sync", True
+    else:
+        state, in_sync = "drifted", False
+    return {
+        "configured": bool(configured),
+        "configured_target": configured,
+        "setting_target": setting_target,
+        "jobs_target": jobs_target,
+        "in_sync": in_sync,
+        "drift": in_sync is False,
+        "state": state,
+        "remedy": ("run `hermes secretary job enable` to reconcile"
+                   if in_sync is False else ""),
+    }
+
+
+def _delivery_label(report: dict[str, Any]) -> str:
+    label = str(report.get("state") or "no jobs")
+    if report.get("remedy"):
+        label += ": " + str(report["remedy"])
+    return label
+
+
 def _jobs_human(jobs: dict[str, Any]) -> str:
     if not jobs.get("available"):
         return "unavailable"
@@ -1168,6 +1224,7 @@ def status_command(args: argparse.Namespace) -> int:
     job_states = dict(projection.get("jobs") or {})
     owned_names = [str(j.get("name") or "") for j in projection.get("owned_jobs") or []
                    if isinstance(j, dict)]
+    delivery_report = _delivery_report(destination, job_states.get("owned") or [])
     next_run = str(projection.get("next_schedule") or "")
     next_action = ""
     if str(onboarding.get("status") or "") == "pending_verification":
@@ -1204,6 +1261,12 @@ def status_command(args: argparse.Namespace) -> int:
             "state": "unverified" if destination else "not-configured",
             "verified_at": "",
             "pending_verification": bool(destination),
+            "effective_target": delivery_report["jobs_target"],
+            "jobs_target": delivery_report["jobs_target"],
+            "in_sync": delivery_report["in_sync"],
+            "drift": delivery_report["drift"],
+            "drift_state": delivery_report["state"],
+            "reconcile": delivery_report["remedy"],
         },
         "health_incident": health_incident.get("incident"),
         "prepare_queue": prepare_queue,
@@ -1233,7 +1296,9 @@ def status_command(args: argparse.Namespace) -> int:
         f"  data root     : {payload['data_root']}",
         f"  policy        : {'present' if payload['policy_present'] else 'MISSING'}",
         f"  config        : {'invalid: ' + config_error if config_error else ('present' if config_summary.get('present') else 'defaults (neutral)')}",
-        f"  deliver       : {payload['deliver']}",
+        f"  deliver       : {payload['deliver']}"
+        + f" ; jobs={delivery_report['jobs_target'] or 'none'}"
+        + f" ({_delivery_label(delivery_report)})",
         f"  monitoring    : {monitoring}",
         f"  cron backend  : {'available' if payload['jobs'].get('available') else 'unavailable'}",
         f"  jobs          : {_jobs_human(payload['jobs'])}",
@@ -1321,14 +1386,18 @@ def doctor_command(args: argparse.Namespace) -> int:
     # ignored via a fixture or a file default.
     gws_enabled = False
     config = None
+    delivery_report = _delivery_report("", jobs.get("jobs") or [])
     try:
         _loaded = _authoritative_config()
         gws_enabled = bool(_loaded.config.get("adapters", {}).get("gws_calendar"))
         _destination = _loaded.config["notification"]["destination"]
         config = _loaded.config
+        delivery_report = _delivery_report(_destination, jobs.get("jobs") or [])
         add("user_config_valid", True,
             ("present" if _loaded.present else "defaults (no user configuration)")
-            + f"; deliver={_destination or 'local (default)'}",
+            + f"; deliver={_destination or 'local (default)'}"
+            + f"; jobs={delivery_report['jobs_target'] or 'none'}"
+            + f" ({_delivery_label(delivery_report)})",
             critical=False)
     except Exception as exc:  # noqa: BLE001 - invalid config is a hard doctor failure
         add("user_config_valid", False,
@@ -1379,7 +1448,7 @@ def doctor_command(args: argparse.Namespace) -> int:
             f"route capability check unavailable ({type(exc).__name__})", critical=False)
     failed = [c for c in checks if c["critical"] and not c["ok"]]
     payload = {"ok": not failed, "checks": checks, "failed": [c["check"] for c in failed],
-               "capabilities": caps}
+               "capabilities": caps, "delivery": delivery_report}
     payload.update(secretary_status.lane_report(
         jobs, portal_schedule=jobs.get("portal_schedule") or "", paused=paused,
         caps=caps, config=config, model_capability=_capability,
