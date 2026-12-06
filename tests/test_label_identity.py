@@ -109,3 +109,89 @@ def test_import_deduplicates_canonical_labels(foreground):
     assert [entry["topic"] for entry in result["migrated"]] == ["Apollo 11 News", "Apollo News"]
     assert [entry["reason"] for entry in result["skipped"]] == ["duplicate"]
     assert leases.lease_state(store)["pinned"] == 2
+
+
+def test_meaning_bearing_punctuation_is_part_of_the_identity():
+    canonical = leases.canonical_interest_label
+    assert canonical("Learning C#") == "learning c#"
+    assert canonical("Learning C") == "learning c"
+    assert canonical("Learning C#") != canonical("Learning C")
+    assert canonical("node.js") == "node.js"
+    assert canonical("C++") == "c++"
+    assert canonical("AT&T") == "at&t"
+    assert canonical("snake_case-name 42") == "snake_case-name 42"
+    assert canonical("Learning C#.") == "learning c#"
+
+
+def test_dismissing_plain_c_with_only_csharp_stored_refuses_and_changes_nothing(foreground):
+    store, ctx, call = foreground
+    pin = _pin(store, "Learning C#")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    result = call("I don't want to see Learning C.", interest="Learning C", turn_id="plain-c")
+    assert result["error"] == "interest_not_found"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+
+    hook = make_pre_llm_hook(ctx)
+    result = hook(platform="cli", user_message="Stop watching Learning C.",
+                  session_id=SESSION, turn_id="stop-plain-c")
+    assert "interest_not_found" in result["context"]
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+    assert leases.lease_state(store)["leases"][pin["id"]] == pin
+
+
+def test_c_and_csharp_pins_coexist_and_are_individually_addressable(foreground):
+    store, _, call = foreground
+    plain = _pin(store, "Learning C")
+    sharp = _pin(store, "Learning C#")
+    assert len(leases.lease_state(store)["leases"]) == 2
+
+    result = call("I don't want to see Learning C.", interest="Learning C", turn_id="dismiss-c")
+    assert result["lease_ids"] == [plain["id"]]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[plain["id"]]["origin"] == "inferred"
+    assert rows[sharp["id"]] == sharp
+
+    result = call("I don't want to see Learning C#.", interest="Learning C#",
+                  turn_id="dismiss-csharp")
+    assert result["lease_ids"] == [sharp["id"]]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[plain["id"]]["origin"] == "inferred"
+    assert rows[sharp["id"]]["origin"] == "inferred"
+
+
+def test_import_preserves_a_genuine_c_and_csharp_pair(foreground):
+    store, _, _ = foreground
+    result = legacy_topics.migrate_topics(
+        store, config={"topics": ["Learning C", "Learning C#"]})
+    assert [entry["topic"] for entry in result["migrated"]] == ["Learning C", "Learning C#"]
+    assert result["skipped"] == []
+    assert leases.lease_state(store)["pinned"] == 2
+
+
+def test_sentence_punctuation_the_owner_adds_still_matches(foreground):
+    store, _, call = foreground
+    pin = _pin(store, "Learning C#")
+    result = call("I don't want to see Learning C#!", interest="Learning C#.",
+                  turn_id="trailing-punctuation")
+    assert result["lease_ids"] == [pin["id"]]
+
+    pin = leases.record_owner_interest(
+        store, goal="Learning C#", reference="conversation:repin")[0]
+    result = call("I don't want to see Learning, C#.", interest="Learning C#",
+                  turn_id="added-comma")
+    assert result["lease_ids"] == [pin["id"]]
+    assert result["matched_by"] == "label_variant"
+
+
+def test_variant_match_never_overrides_an_exact_match_for_another_pin(foreground):
+    store, _, call = foreground
+    punctuated = _pin(store, "Learning, C#")
+    plain = _pin(store, "Learning C#")
+
+    result = call("I don't want to see Learning, C#.", interest="Learning, C#",
+                  turn_id="exact-wins")
+    assert result["lease_ids"] == [punctuated["id"]]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[punctuated["id"]]["origin"] == "inferred"
+    assert rows[plain["id"]] == plain

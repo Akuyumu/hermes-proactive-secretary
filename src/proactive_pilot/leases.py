@@ -32,6 +32,10 @@ _PIN_HORIZON = 30
 _INFERRED_HORIZON = 14
 _TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}")
 _NON_OBSERVATION_REFS = {"fetch", "http", "transport", "memory", "rationale", "success", "ok"}
+_SENTENCE_PUNCTUATION = ".,;:!?"
+_ENCLOSING_QUOTES = "\"'“”‘’„‟‚‛«»‹›「」『』"
+_INTERNAL_DOT = re.compile(r"(?<=\w)\.(?=\w)")
+_DOT_SENTINEL = "\ue000"
 
 
 class LeaseError(ValueError):
@@ -190,12 +194,28 @@ def public_lease_text(text, *, private_context=None, min_words=2):
 
 
 def canonical_interest_label(text: str) -> str:
-    """Return the comparison key for an interest label."""
-    label = " ".join(normalize("NFKC", text).split())
-    label = label.lstrip(" \"'“”‘’„‟‚‛«»‹›「」『』")
-    while label and (label[-1] == " " or category(label[-1]).startswith("P")):
-        label = label[:-1]
-    return label.casefold()
+    """Return the comparison key for an interest label.
+
+    Meaning-bearing punctuation (``#``, ``+``, ``&``, internal ``-``/``_`` and
+    a dot joining two word characters, as in ``node.js``) is kept. Only
+    enclosing quotes and sentence-level trailing punctuation are removed.
+    """
+    label = normalize("NFKC", text).strip()
+    while label:
+        trimmed = label.strip(_ENCLOSING_QUOTES).strip()
+        if trimmed and trimmed[-1] in _SENTENCE_PUNCTUATION:
+            trimmed = trimmed[:-1].rstrip()
+        if trimmed == label:
+            break
+        label = trimmed
+    return " ".join(label.split()).casefold()
+
+
+def canonical_interest_variant(text: str) -> str:
+    """Return a key with sentence punctuation the owner typed removed."""
+    label = _INTERNAL_DOT.sub(_DOT_SENTINEL, normalize("NFKC", text))
+    label = "".join(" " if char in _SENTENCE_PUNCTUATION else char for char in label)
+    return canonical_interest_label(label.replace(_DOT_SENTINEL, "."))
 
 
 def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> str:
@@ -224,14 +244,12 @@ def _identity(goal, source):
     return "lease_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
 
 
-def _matching_leases(records, goal):
-    key = canonical_interest_label(goal)
-    return [row for row in records if canonical_interest_label(row["goal"]) == key]
+def _matching_leases(records, goal, *, key=canonical_interest_label):
+    wanted = key(goal)
+    return [row for row in records if canonical_interest_label(row["goal"]) == wanted]
 
 
-def resolve_interest_label(records, goal):
-    """Resolve exactly one lease for the named label."""
-    matches = _matching_leases(records, goal)
+def _unique_match(matches):
     if not matches:
         raise LeaseNotFound("interest_not_found")
     if len(matches) > 1:
@@ -239,11 +257,28 @@ def resolve_interest_label(records, goal):
     return matches[0]
 
 
-def _source_lease(data, goal, source):
+def resolve_interest_label_match(records, goal):
+    """Resolve one lease exactly, then by a single owner-added label variant."""
+    records = list(records)
+    exact = _matching_leases(records, goal)
+    if exact:
+        return _unique_match(exact), "exact"
+    variant = _matching_leases(records, goal, key=canonical_interest_variant)
+    return _unique_match(variant), "label_variant"
+
+
+def resolve_interest_label(records, goal):
+    """Resolve exactly one lease for the named label."""
+    return resolve_interest_label_match(records, goal)[0]
+
+
+def _source_lease(data, goal, source, *, variant=False):
     # Existing rows can have IDs made from pre-canonical labels.
+    records = [row for row in data["leases"].values() if row["source"] == source]
     try:
-        return resolve_interest_label((row for row in data["leases"].values()
-                                       if row["source"] == source), goal)
+        if variant:
+            return resolve_interest_label_match(records, goal)[0]
+        return _unique_match(_matching_leases(records, goal))
     except LeaseNotFound:
         return None
 
@@ -685,7 +720,7 @@ class LeaseSelection:
 
 def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner statement",
               only_new=False, pin_cap=None):
-    prior = _source_lease(data, goal, _OWNER_SOURCE)
+    prior = _source_lease(data, goal, _OWNER_SOURCE, variant=True)
     withdrawals = _withdrawal_keys(data, goal)
     if only_new and (prior is not None or withdrawals):
         return None
@@ -724,7 +759,7 @@ def demote_pin(store, *, goal, reference, now=None) -> dict:
     now = _now(store, now)
     reference = _token(reference)
     with _writer(store) as (directory, data):
-        prior = _source_lease(data, goal, _OWNER_SOURCE)
+        prior = _source_lease(data, goal, _OWNER_SOURCE, variant=True)
         if prior and prior.get("demoted_by") == reference:
             return prior
         if not prior or prior["origin"] != "owner" or not _active(prior, now):

@@ -231,15 +231,22 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
         store = StateStore(paths.state_dir(), Clock())
         now = store.clock.now()
         revision = None
+        matched_by = "exact"
         spoken_goal = match["goal"]
         if action == "dismiss" and is_deictic_interest(spoken_goal):
             state = leases.lease_state(store, now=now)
             goal = _resolve_notice(ctx, store, turn, body.get("notice_reference"), state["leases"].values(), now)
             revision = state["revision"]
         else:
-            if leases.canonical_interest_label(spoken_goal) != leases.canonical_interest_label(interest):
+            spoken_key = leases.canonical_interest_label(spoken_goal)
+            interest_key = leases.canonical_interest_label(interest)
+            if spoken_key != interest_key and not (
+                    leases.canonical_interest_variant(spoken_goal) == interest_key
+                    or leases.canonical_interest_variant(interest) == spoken_key):
                 return _refused("interest_not_found")
             goal = spoken_goal
+        _, matched_by = leases.resolve_interest_label_match(
+            leases.lease_state(store, now=now)["leases"].values(), goal)
         if other_request and replacement is None:
             return _refused("replacement_not_named")
         if replacement is not None:
@@ -270,8 +277,12 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
         return _refused("invalid_interest_request")
     except (CorruptStateError, OSError):
         return _refused("lease_store_unavailable")
-    return {"ok": True, "status": "kept" if action == "keep" else "dismissed",
-            "lease_ids": [record["id"] for record in changed]}
+    result = {"ok": True, "status": "kept" if action == "keep" else "dismissed",
+              "lease_ids": [record["id"] for record in changed]}
+    if matched_by == "label_variant":
+        result.update({"match": "label_variant", "matched": "label_variant",
+                       "matched_by": "label_variant"})
+    return result
 
 
 def tool_handler(ctx: Any):

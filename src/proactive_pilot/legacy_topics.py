@@ -387,6 +387,15 @@ def _pin_topic(store, topic, seen, *, now):
     if key in seen:
         return "duplicate", "duplicate", None
     seen.add(key)
+    matched_by = "exact"
+    owner_rows = [row for row in leases.lease_state(store, now=now)["leases"].values()
+                  if row["source"] == {"kind": "owner_statement", "url": ""}]
+    try:
+        _, matched_by = leases.resolve_interest_label_match(owner_rows, goal)
+    except leases.LeaseNotFound:
+        pass
+    except leases.LeaseAmbiguous:
+        return "already_recorded", "interest_ambiguous", None
     try:
         pins = leases.record_owner_interest(
             store, goal=goal, reference=MIGRATION_ID, judgement=_JUDGEMENT,
@@ -395,10 +404,11 @@ def _pin_topic(store, topic, seen, *, now):
     except leases.PinLimitReached:
         return "pin_cap_reached", "pin_cap_reached", None
     except leases.LeaseAmbiguous:
-        return "already_recorded", "already_recorded", None
+        return "already_recorded", "interest_ambiguous", None
     if pins:
-        return "pinned", None, goal
-    return "already_recorded", "already_recorded", None
+        return "pinned", "label_variant" if matched_by == "label_variant" else None, goal
+    return ("already_recorded", "label_variant" if matched_by == "label_variant"
+            else "already_recorded", None)
 
 
 def _accounted(entries, recorded):

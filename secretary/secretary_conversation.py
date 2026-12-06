@@ -478,7 +478,8 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
     from proactive_pilot.clock import Clock
     from proactive_pilot.contextsnapshot import context_texts, load_context_snapshot
     from proactive_pilot.leases import (
-        LeaseAmbiguous, LeaseNotFound, canonical_interest_label, owner_interest_label, record_owner_interest,
+        LeaseAmbiguous, LeaseNotFound, canonical_interest_label, lease_state, owner_interest_label,
+        record_owner_interest, resolve_interest_label_match,
     )
     from proactive_pilot.state import StateStore
     from proactive_pilot.watchstore import validate_public_topic
@@ -513,11 +514,19 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
         return
     turn_key = turn_id or f"{now.isoformat()}|{text}"
     reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
+    matched_by = "exact"
+    try:
+        owner_rows = [row for row in lease_state(store, now=now)["leases"].values()
+                      if row["source"] == {"kind": "owner_statement", "url": ""}]
+        _, matched_by = resolve_interest_label_match(owner_rows, goal)
+    except (LeaseAmbiguous, LeaseNotFound):
+        pass
     try:
         record_owner_interest(store, goal=goal, reference=reference, now=now,
                               withdraw=withdraw, require_existing=withdraw, replacement=replacement)
     except (LeaseAmbiguous, LeaseNotFound) as exc:
         return str(exc)
+    return "label_variant" if matched_by == "label_variant" else None
 
 
 def _previous_human_turn_at(history: Any) -> float | None:
@@ -544,16 +553,20 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
         chat_type = str(kwargs.get("chat_type") or "")
         is_shared = bool(kwargs.get("is_shared", False))
         is_first_turn = bool(kwargs.get("is_first_turn", False))
-        interest_refusal = None
+        interest_result = None
         try:
-            interest_refusal = _owner_interest_turn(
+            interest_result = _owner_interest_turn(
                 platform, user_message, chat_type=chat_type, is_shared=is_shared,
                 parent_session_id=str(kwargs.get("parent_session_id") or ""),
                 session_id=session_id, turn_id=str(kwargs.get("turn_id") or ""),
             )
         except Exception as exc:  # noqa: BLE001 - keep the existing conversation flow
             _LOG.error("Could not record owner interest (%s)", type(exc).__name__)
-        interest_guidance = f"Interest change refused ({interest_refusal})." if interest_refusal else None
+        if interest_result == "label_variant":
+            interest_guidance = "Interest change matched by label variant."
+        else:
+            interest_guidance = (f"Interest change refused ({interest_result})."
+                                 if interest_result else None)
         # Always remember an eligible human turn, even when relevance or
         # onboarding context has higher display priority. Consent checks read
         # this trusted turn; they never rely on model reply metadata.
