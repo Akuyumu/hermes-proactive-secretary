@@ -15,6 +15,7 @@ _CONVERSATION_REGISTRATION: dict = {}
 _PORTAL_NOTICE_REGISTRATION: dict = {}
 _GUIDANCE_REGISTRATION: dict = {}
 _ACKNOWLEDGE_REGISTRATION: dict = {}
+_DISCOVERY_SEARCH_REGISTRATION: dict = {}
 
 
 def _plugin_root() -> Path:
@@ -155,6 +156,15 @@ def register(ctx) -> None:
         _ACKNOWLEDGE_REGISTRATION.update({
             "acknowledge_tool": False,
             "acknowledge_tool_error": f"{type(exc).__name__}: {exc}",
+        })
+
+    try:
+        from .secretary.secretary_discovery_search import register_tool as register_discovery_search_tool
+        _DISCOVERY_SEARCH_REGISTRATION.update(register_discovery_search_tool(ctx))
+    except Exception as exc:  # noqa: BLE001 - registration stays optional
+        _DISCOVERY_SEARCH_REGISTRATION.update({
+            "discovery_search_tool": False,
+            "discovery_search_tool_error": type(exc).__name__,
         })
 
     ctx.register_cli_command(

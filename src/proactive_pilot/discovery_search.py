@@ -1,0 +1,153 @@
+"""One journaled public search through the existing native search bridge."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+from uuid import uuid4
+
+from .discovery import DiscoveryRejected, vet_discovered_url
+from .policy import load_policy
+from .searchbridge import (
+    STATUS_EMPTY,
+    STATUS_INVALID,
+    STATUS_OK,
+    STATUS_RATE_LIMITED,
+    STATUS_UNSUPPORTED,
+    build_native_bridge,
+)
+
+JOURNAL_NAME = "discovery-queries.jsonl"
+MAX_LIMIT = 10
+_WORD_RE = re.compile(r"[^\W_]+")
+_IDENTIFIER_RE = re.compile(
+    r"(?:\b[a-z][a-z0-9+.-]*:)?//\S+"
+    r"|(?:mailto:)?[\w.!#$%&'*+/=?^`{|}~+-]+@[\w-]+(?:\.[\w-]+)*"
+    r"|(?<![\w.-])(?:[\w-]+\.)+[a-z]{2,63}(?![\w-])(?::\d+)?(?:[/?#]\S*)?"
+    r"|(?<!\w)(?:tel:\s*)?\+?\(?\d(?:[ .()/\-]*\d){6,}(?:[ -]*(?:ext\.?|x|#) *\d+)?\)?(?!\w)"
+    r"|@[\w-]+(?:\.[\w-]+)*"
+    r"|\d{6,}",
+    re.IGNORECASE,
+)
+
+
+class SearchInputError(ValueError):
+    """Invalid public search input, with a fixed reason code."""
+
+
+def _four_word_phrases(text: str) -> set[tuple[str, ...]]:
+    words = _WORD_RE.findall(text.casefold())
+    return set(zip(words, words[1:], words[2:], words[3:]))
+
+
+def _public_text(raw: str, *, private_context: list[str] | None, min_words: int) -> str:
+    if not isinstance(raw, str):
+        raise SearchInputError("invalid_text")
+    text = " ".join(raw.split())
+    if not text:
+        raise SearchInputError("empty_text")
+    if len(text) > 400 or len(_WORD_RE.findall(text)) > 24:
+        raise SearchInputError("text_too_long")
+    cleaned = " ".join(token for token in _IDENTIFIER_RE.sub(" ", text).split()
+                       if _WORD_RE.search(token))
+    if len(_WORD_RE.findall(cleaned)) < min_words:
+        raise SearchInputError("too_few_public_words")
+
+    # As in the interest proposer, compare actual phrases from ephemeral
+    # context so generic subjects can still pass without an entity blacklist.
+    phrases = _four_word_phrases(text) | _four_word_phrases(cleaned)
+    if phrases and any(phrases & _four_word_phrases(entry) for entry in private_context or []):
+        raise SearchInputError("private_phrase_copied")
+    return cleaned
+
+
+def prepare_query(raw: str, *, purpose: str, private_context: list[str] | None = None) -> str:
+    """Apply the same public-phrase rules for every purpose."""
+    return _public_text(raw, private_context=private_context, min_words=2)
+
+
+def _journal_opener(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+def _append_journal(path, record: dict, *, once: bool = False) -> bool:
+    with open(path, "a+", encoding="utf-8", opener=_journal_opener) as journal:
+        fcntl.flock(journal, fcntl.LOCK_EX)
+        if once:
+            journal.seek(0)
+            # Claim the run under the same lock as the append. A pending row
+            # still spends the run if the process stops after dispatch.
+            marker = f'"receipt": "{record["receipt"]}"'
+            if any(marker in line for line in journal):
+                return False
+        journal.write(json.dumps(record) + "\n")
+        journal.flush()
+        os.fsync(journal.fileno())
+    return True
+
+
+def _vetted_results(hits, limit: int) -> list[dict[str, str]]:
+    results = []
+    for hit in hits:
+        try:
+            url = vet_discovered_url(hit.url)
+        except DiscoveryRejected:
+            continue
+        results.append({"title": hit.title, "url": url, "published": hit.published,
+                        "snippet": hit.description[:240]})
+        if len(results) == limit:
+            break
+    return results
+
+
+def run_search(query, *, store, route=None, limit=5, purpose="discovery") -> dict:
+    """Run one public search. An explicit route supplies a compatible bridge."""
+    return _run_search(query, store=store, route=route, limit=limit, purpose=purpose)
+
+
+def _run_search(query, *, store, route=None, limit, purpose,
+                private_context: list[str] | None = None, run_id: str | None = None) -> dict:
+    query = prepare_query(query, purpose=purpose, private_context=private_context)
+    purpose = _public_text(purpose, private_context=private_context, min_words=1)
+    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
+        raise SearchInputError("invalid_limit")
+
+    path = store.root / JOURNAL_NAME
+    receipt = hashlib.sha256(run_id.encode()).hexdigest() if run_id else uuid4().hex
+    pending = {
+        "at": store.clock.now().isoformat(),
+        "receipt": receipt,
+        "purpose": purpose,
+        "query": query,
+        "route": "native_web_search" if route is None else "provided_bridge",
+        "outcome": "pending",
+    }
+    if not _append_journal(path, pending, once=run_id is not None):
+        return {"receipt": receipt, "outcome": "skipped", "results": [],
+                "error_class": "run_limit_reached"}
+
+    results = []
+    error_class = None
+    try:
+        if route is None:
+            # Use the collectors' route factory and policy, without binding
+            # this one-off search to their watch cache or rate-limit state.
+            route = build_native_bridge(load_policy(store.root.parent / "policy.json"))
+        found = route.search(query)
+        if found.status in (STATUS_OK, STATUS_EMPTY):
+            outcome = "completed"
+            results = _vetted_results(found.hits, limit)
+        elif found.status == STATUS_UNSUPPORTED:
+            outcome, error_class = "skipped", STATUS_UNSUPPORTED
+        else:
+            outcome = "failed"
+            error_class = found.status if found.status in (STATUS_INVALID, STATUS_RATE_LIMITED) else "failed"
+    except Exception:
+        outcome, error_class = "failed", "search_error"
+
+    final = {"receipt": receipt, "outcome": outcome, "results": len(results),
+             "error_class": error_class}
+    _append_journal(path, final)
+    return {**final, "results": results}
