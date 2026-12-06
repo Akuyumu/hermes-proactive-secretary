@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 from uuid import uuid4
 
-from .discovery import DiscoveryRejected, vet_discovered_url
+from .discovery import DiscoveryRejected, adoption_url, vet_discovered_url
 from .policy import load_policy
 from .searchbridge import (
     STATUS_EMPTY,
@@ -69,7 +70,48 @@ def prepare_query(raw: str, *, purpose: str, private_context: list[str] | None =
 
 
 def _journal_opener(path: str, flags: int) -> int:
-    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("public read journal must be a regular file")
+    return fd
+
+
+def receipt_urls(urls) -> list[str]:
+    """Bind a read to its public URLs without saving the result payload."""
+    refs = set()
+    for url in urls:
+        try:
+            canonical = adoption_url(url)
+        except DiscoveryRejected:
+            continue
+        refs.add(hashlib.sha256(canonical.encode()).hexdigest())
+    return sorted(refs)
+
+
+def journaled_urls(store, receipt: str) -> set[str]:
+    try:
+        with open(store.root / JOURNAL_NAME, encoding="utf-8", opener=_journal_opener) as journal:
+            fcntl.flock(journal, fcntl.LOCK_SH)
+            for line in journal:
+                row = json.loads(line)
+                if row.get("receipt") == receipt and row.get("outcome") == "completed":
+                    return set(row.get("url_refs", []))
+    except FileNotFoundError:
+        pass
+    return set()
+
+
+def record_public_read(store, *, route: str, urls) -> str | None:
+    refs = receipt_urls(urls)
+    if not refs:
+        return None
+    receipt = uuid4().hex
+    _append_journal(store.root / JOURNAL_NAME, {
+        "receipt": receipt, "outcome": "completed", "route": route, "url_refs": refs,
+        "at": store.clock.now().isoformat(),
+    })
+    return receipt
 
 
 def _append_journal(path, record: dict, *, once: bool = False) -> bool:
@@ -149,5 +191,6 @@ def _run_search(query, *, store, route=None, limit, purpose,
 
     final = {"receipt": receipt, "outcome": outcome, "results": len(results),
              "error_class": error_class}
-    _append_journal(path, final)
+    refs = receipt_urls(result["url"] for result in results)
+    _append_journal(path, {**final, "url_refs": refs} if refs else final)
     return {**final, "results": results}

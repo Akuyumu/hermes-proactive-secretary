@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from .discovery import canonical_source_url
 from .discovery_search import SearchInputError, prepare_query
 from .publicfeeds import URLRejected, validate_public_url
 from .state import CorruptStateError
@@ -19,6 +20,8 @@ from .state import CorruptStateError
 LEASE_FILE = "source-leases.json"
 SCHEMA = 1
 MAX_ACTIVE_INFERRED = 12
+MAX_ADOPTIONS_PER_RUN = 2
+ADOPTION_AUTHORITY = {"class": "standing_public_discovery", "reference": "discovery_mode=active"}
 MAX_INFERRED_RENEWALS = 4
 EXPIRY_RESERVATION = timedelta(days=3)
 _OWNER_SOURCE = {"kind": "owner_statement", "url": ""}
@@ -39,6 +42,13 @@ class LeaseConflict(LeaseError):
 class LeaseNotFound(LeaseError):
     """No lease matches the named interest."""
 
+
+class AdoptionRefused(LeaseError):
+    """Adoption failed a URL or budget check."""
+
+    def __init__(self, status, *, lease_id=None):
+        super().__init__(status)
+        self.lease_id = lease_id
 
 class RenewalNeedsFreshEvidence(LeaseError):
     """An extension requires a new dated observation."""
@@ -187,6 +197,8 @@ def _source(value):
 def _authority(value):
     if not isinstance(value, dict):
         raise LeaseError("authority must have a class and reference")
+    if value == ADOPTION_AUTHORITY:
+        return dict(ADOPTION_AUTHORITY)
     return {key: _token(value.get(key)) for key in ("class", "reference")}
 
 
@@ -208,6 +220,21 @@ def _evidence(value, now):
 def _active(record, now):
     return record["status"] == "active" and (
         record["origin"] == "owner" or _timestamp(record["deadline"]) > now)
+
+
+def _inferred_cap_reached(records, now):
+    return sum(row["origin"] == "inferred" and _active(row, now)
+               for row in records) >= MAX_ACTIVE_INFERRED
+
+
+def check_adoption(records, *, url, run, now):
+    for row in records:
+        existing_url = row["source"]["url"]
+        if existing_url and canonical_source_url(existing_url) == url:
+            raise AdoptionRefused("already_watched", lease_id=row["id"])
+    if (sum(row.get("adoption_run") == run for row in records) >= MAX_ADOPTIONS_PER_RUN
+            or _inferred_cap_reached(records, now)):
+        raise AdoptionRefused("adoption_budget_reached")
 
 
 def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now,
@@ -259,9 +286,7 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
     if (action == "renew" and origin == "inferred"
             and deadline <= _timestamp(prior["deadline"])):
         raise LeaseError("renewal must extend the deadline")
-    if origin == "inferred" and action != "renew" and sum(
-            record["origin"] == "inferred" and _active(record, now)
-            for record in data["leases"].values()) >= MAX_ACTIVE_INFERRED:
+    if origin == "inferred" and action != "renew" and _inferred_cap_reached(data["leases"].values(), now):
         raise LeaseError("active inferred lease cap reached")
     record = {
         "id": lease_id, "goal": prior["goal"] if prior else goal, "source": source,
@@ -271,7 +296,7 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
         "judgement": judgement, "status": "active",
     }
     if prior:
-        for field in ("demoted_at", "demoted_by", "dismissed_by"):
+        for field in ("demoted_at", "demoted_by", "dismissed_by", "adoption_run"):
             if field in prior:
                 record[field] = prior[field]
     return record
@@ -284,7 +309,8 @@ def _record(data, record):
 
 
 def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_days, now=None,
-                 revision=None, judgement="source observation", private_context=None) -> dict:
+                 revision=None, judgement="source observation", private_context=None,
+                 adoption_run=None) -> dict:
     """Mutate one lease. Pass the document revision from lease_state for CAS.
 
     A renewal of an expired lease is an explicit revive. Use renew_for_wake
@@ -295,12 +321,20 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
         _check_revision(data, revision)
         goal = public_lease_text(goal, private_context=private_context)
         source = _source(source)
+        if adoption_run is not None:
+            adoption_run = _token(adoption_run)
+            if action != "grant" or not source["url"] or authority != ADOPTION_AUTHORITY:
+                raise LeaseError("adoption requires a public discovery grant")
+            check_adoption(data["leases"].values(), url=canonical_source_url(source["url"]),
+                           run=adoption_run, now=now)
         record = _transition(
             data, action=action, goal=goal, source=source, evidence=evidence,
             authority=authority, horizon_days=horizon_days, now=now,
             judgement=public_lease_text(judgement, private_context=private_context),
         )
         if record is not data["leases"].get(record["id"]):
+            if adoption_run is not None:
+                record["adoption_run"] = adoption_run
             _record(data, record)
             _commit(directory, data, [record])
         return record
@@ -398,6 +432,7 @@ class LeaseSelection:
         self.goals: dict[str, bool] = {}
         self.pins: dict[str, bool] = {}
         self.goal_urls: dict[str, set[str]] = {}
+        self.adopted_sources: dict[str, dict] = {}
         records = lease_state(store, now=now)["leases"] if store is not None else {}
         for record in records.values():
             goal = record["goal"].casefold()
@@ -408,6 +443,8 @@ class LeaseSelection:
             index[key] = index.get(key, False) or active
             if url:
                 self.goal_urls.setdefault(goal, set()).add(url)
+                if active and record.get("adoption_run"):
+                    self.adopted_sources[url] = record
 
     def goal_key(self, topic) -> str:
         if self.goals:

@@ -58,7 +58,7 @@ def ip_is_global(address: str) -> bool:
     # slip a non-obvious address past the pre-flight vetting.
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return False
-    if not ip.is_global:
+    if not ip.is_global or ip.is_multicast:
         return False
     for net in _EXTRA_NON_PUBLIC:
         if ip.version == net.version and ip in net:
@@ -149,11 +149,13 @@ class PinnedHTTPSTransport:
         connector: Callable[[str, int, str, int], Any] | None = None,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
         max_url_chars: int = _MAX_URL_CHARS,
+        single_address: bool = False,
     ):
         self.resolver = resolver
         self.connector = connector or self._default_connector
         self.max_redirects = max(0, int(max_redirects))
         self.max_url_chars = max(64, int(max_url_chars))
+        self.single_address = single_address
 
     # -- default (real) connector -----------------------------------------
     def _default_connector(self, host: str, port: int, ip: str, timeout: int) -> Any:
@@ -189,7 +191,8 @@ class PinnedHTTPSTransport:
             port = int(parsed.port or 443)
             addresses = resolve_public_ips(host, resolver=self.resolver)
             status, resp_headers, body, location = self._exchange(
-                host, port, addresses, parsed, headers, timeout, max_bytes)
+                host, port, addresses[:1] if self.single_address else addresses,
+                parsed, headers, timeout, max_bytes)
             if status == 304:
                 return pf.FetchResponse(304, resp_headers, b"", vetted)
             if status in _REDIRECT_STATUSES and location:

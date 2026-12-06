@@ -161,7 +161,7 @@ def _reject_unsafe(text: str, *, label: str, max_chars: int) -> str:
     return text
 
 
-def validate_public_topic(topic: Any) -> str:
+def validate_public_topic(topic: Any, *, max_chars: int = MAX_TOPIC_CHARS) -> str:
     """Return a validated, public-safe topic or raise ``WatchError``.
 
     This separates the validated public-safe topic from any local context: only
@@ -171,7 +171,7 @@ def validate_public_topic(topic: Any) -> str:
     text = _collapsed(topic)
     if text.lower() in BLANKET_TOPICS:
         raise WatchError("refusing a blanket public_topic")
-    return _reject_unsafe(text, label="public_topic", max_chars=MAX_TOPIC_CHARS)
+    return _reject_unsafe(text, label="public_topic", max_chars=max_chars)
 
 
 def validate_criteria(value: Any) -> list[str]:

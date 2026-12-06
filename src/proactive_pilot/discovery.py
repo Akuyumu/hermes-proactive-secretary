@@ -25,6 +25,8 @@ Safety (fail-closed, no fabricated coverage):
 """
 from __future__ import annotations
 
+import ipaddress
+import socket
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -104,6 +106,38 @@ def vet_discovered_url(
         return publictransport.vet_public_url(url, resolver=resolver)
     except publictransport.TransportRejected as exc:
         raise DiscoveryRejected(str(exc)) from exc
+
+
+def canonical_source_url(url: str) -> str:
+    """Normalize only the URL parts that do not change the fetched resource."""
+    parsed = urllib.parse.urlsplit(url)
+    host = pf.canonical_host(parsed.hostname or "")
+    if ":" in host:
+        host = f"[{host}]"
+    if parsed.port not in (None, 443):
+        host = f"{host}:{parsed.port}"
+    return parsed._replace(netloc=host, path=parsed.path or "/", fragment="").geturl()
+
+
+def adoption_url(url: str) -> str:
+    """Check adoption URL syntax before DNS or receipt matching."""
+    if not isinstance(url, str) or len(url) > 2048:
+        raise DiscoveryRejected("invalid source URL")
+    try:
+        parsed = pf.validate_public_url(url, generic_opt_in=True)
+    except pf.URLRejected as exc:
+        raise DiscoveryRejected(str(exc)) from exc
+    host = pf.canonical_host(parsed.hostname or "")
+    if parsed.username is not None or any(ord(char) < 33 or ord(char) == 127 for char in url):
+        raise DiscoveryRejected("invalid source URL")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            return canonical_source_url(url)
+    raise DiscoveryRejected("source requires a public hostname")
 
 
 # --------------------------------------------------------------------------- #

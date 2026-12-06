@@ -26,6 +26,7 @@ from .alertrefs import remember_alert
 from .collectors import default_sources
 from .contextsnapshot import inspect_metadata as snapshot_metadata
 from .contextsnapshot import load_context_snapshot
+from .publicfeeds import public_feed_collection_enabled
 from .evaluator import EvaluatorResult, FakeEvaluator, NativeEvaluator, fixture_packet, resolve_toolset_tools, validate_object
 from .feedback import (
     FeedbackError,
@@ -240,6 +241,7 @@ def collect_public_and_adaptive(
 
     results: list = []
     feeds_enabled = bool(policy.get("feeds_enabled", True))
+    feed_collection = public_feed_collection_enabled(policy, store, clock.now())
     adaptive_on = _adaptive_work_enabled(policy)
     inferred_on = _inferred_goals_enabled(policy)
     from .source_maintenance import (NativeEquivalenceDecider,
@@ -317,7 +319,7 @@ def collect_public_and_adaptive(
     ledger = PublicAttemptLedger(
         int(policy.get("feed_max_sources_per_run", 2)),
         adaptive_first=bool(adaptive_first),
-        ordinary_active=feeds_enabled,
+        ordinary_active=feed_collection,
         adaptive_active=bool(adaptive_on
                             and str((prepared or {}).get("status") or "") == "prepared"),
     )
@@ -383,7 +385,7 @@ def collect_public_and_adaptive(
 
     if adaptive_on and adaptive_first:
         results.extend(_run_adaptive())
-    if feeds_enabled:
+    if feed_collection:
         results.extend(_run_ordinary())
     if adaptive_on and not adaptive_first:
         results.extend(_run_adaptive())
@@ -706,6 +708,7 @@ def _run_once(args: argparse.Namespace, *, evaluator=None, location_http=None) -
                 # policy (and every legacy/default run) byte-for-byte unchanged.
                 collection_policy = dict(policy)
                 collection_policy.update({
+                    "_adopted_public_reads": policy.get("adaptive_mode") == "active",
                     "adaptive_mode": "disabled",
                     "adaptive_evidence_enabled": False,
                     "adaptive_inferred_goals_enabled": False,
@@ -718,7 +721,7 @@ def _run_once(args: argparse.Namespace, *, evaluator=None, location_http=None) -
                     "firecrawl_consent": False,
                     "firecrawl_mcp_server": "",
                 })
-            if (collection_policy.get("feeds_enabled", True)
+            if (public_feed_collection_enabled(collection_policy, store, clock.now())
                     or _adaptive_work_enabled(collection_policy)):
                 # ONE public HTTP/source budget shared by ordinary feeds and the
                 # optional adaptive evidence path: no second additive cap. The

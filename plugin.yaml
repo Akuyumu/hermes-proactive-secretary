@@ -33,9 +33,11 @@ provides_tools:
   - secretary_guidance
   - secretary_acknowledge
   - secretary_discovery_search
+  - secretary_adopt_source
   - secretary_interest
 provides_hooks:
   - pre_llm_call
+  - transform_tool_result
 
 # Ordinary native Desktop controls (Settings -> Plugins). Hermes reads this as a
 # mapping of setting key -> field spec and writes edits under

@@ -31,9 +31,10 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
+from html.parser import HTMLParser
 from typing import Any, Callable
 
-from .collectors import SourceResult, safe_source_error
+from .collectors import SourceResult, _parse_time, safe_source_error
 
 SCHEMA = 1
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024
@@ -756,6 +757,7 @@ def _json_rows(data: Any) -> list[Any]:
 _NORMALIZED_CONTENT_TYPES: dict[str, tuple[str, ...]] = {
     "web_json": ("json",),
     "web_page": ("html", "xml", "xhtml"),
+    "dated_web_page": ("html", "xhtml"),
     "rss": ("xml", "rss", "atom", "html"),
     "reddit_rss": ("xml", "rss", "atom", "html"),
     "cna_rss": ("xml", "rss", "atom", "html"),
@@ -1800,6 +1802,28 @@ def parse_web_page(body: bytes, *, max_items: int = DEFAULT_MAX_ITEMS) -> list[d
     return out
 
 
+class _PageDateParser(HTMLParser):
+    published = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta" or self.published:
+            return
+        attrs = dict(attrs)
+        label = (attrs.get("property") or attrs.get("name") or "").lower()
+        if label in {"article:published_time", "article:modified_time", "datepublished", "datemodified"}:
+            if _parse_time(attrs.get("content")):
+                self.published = attrs["content"]
+
+
+def _parse_dated_web_page(body: bytes, *, max_items: int) -> list[dict[str, Any]]:
+    items = parse_web_page(body, max_items=max_items)
+    if not items[0]["link"]:
+        dates = _PageDateParser()
+        dates.feed(body.decode("utf-8", "replace"))
+        items[0]["published"] = dates.published
+    return items
+
+
 _MARKDOWN_HEADING_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
@@ -1864,6 +1888,8 @@ def parse_source(
         return parse_web_json(body, max_items=max_items)
     if kind == "web_page":
         return parse_web_page(body, max_items=max_items)
+    if kind == "dated_web_page":
+        return _parse_dated_web_page(body, max_items=max_items)
     return parse_rss_atom(body, max_items=max_items)
 
 
@@ -2107,6 +2133,35 @@ def save_registry(store: Any | None, registry: dict[str, Any]) -> None:
     if store is None:
         return
     store.save("public_registry.json", registry)
+
+
+def leased_read_links(store, records, receipts: set[str]) -> dict[str, list[str]]:
+    """Find URLs attached to cached reads of previously leased public routes."""
+    from .adaptive import load_adaptive_registry
+    from .discovery import adoption_url
+
+    leased = {record["source"]["url"] for record in records if record["source"]["url"]}
+    links = {}
+    if not leased or not receipts:
+        return links
+    for registry in (load_registry(store), load_adaptive_registry(store)):
+        for row in registry["sources"].values():
+            if (row.get("url") not in leased or not row.get("cache_at")
+                    or row.get("kind") == LTA_TRAIN_ALERTS_KIND):
+                continue
+            for item in row.get("cache_items") or []:
+                receipt = item.get("ref")
+                if receipt not in receipts:
+                    continue
+                urls = links.setdefault(receipt, [])
+                for link in (row["url"], sanitize_evidence_link(item.get("link"))):
+                    try:
+                        url = adoption_url(urllib.parse.urljoin(row["url"], link))
+                    except ValueError:
+                        continue
+                    if url not in urls:
+                        urls.append(url)
+    return links
 
 
 def _source_id(kind: str, url: str) -> str:
@@ -2506,6 +2561,7 @@ def _collect_one(
     firecrawl: Any = None,
     credentialed_fetcher: Callable[..., FetchResponse] | None = None,
     transport_gate: Any = None,
+    identify_kind: Callable[[FetchResponse], str] | None = None,
 ) -> tuple[SourceResult, int]:
     sid = str(rec.get("id") or "")
     kind = str(rec.get("kind") or "rss")
@@ -2684,6 +2740,8 @@ def _collect_one(
         return SourceResult(name, "error", error=f"http {response.status}", checked_at=now.isoformat(),
                             failure=f"http {response.status}"), used
 
+    if identify_kind is not None:
+        kind = rec["kind"] = identify_kind(response)
     if rec.get("discovered") or kind == LTA_TRAIN_ALERTS_KIND:
         # A body must match its declared route before parse. A clearly mismatched
         # type (binary body, or HTML served for a JSON route) fails closed and is
@@ -2870,6 +2928,81 @@ def _collect_one(
                         truncated=bool(len(parsed) >= int(policy.get("feed_max_items", DEFAULT_MAX_ITEMS)))), used
 
 
+def probe_public_source(url: str, policy: dict, clock: Any) -> tuple[str, int, str | None]:
+    """Collect once with the normal transport and parser, without a registry/cache."""
+    from .collectors import SourceTimeout, wallclock_alarm
+    from .discovery import classify_hit
+    from .publictransport import PinnedHTTPSTransport
+
+    timeout = min(5, max(1, int(policy.get("feed_timeout_seconds", DEFAULT_TIMEOUT))))
+    max_bytes = min(DEFAULT_MAX_BYTES, int(policy.get("feed_max_bytes", DEFAULT_MAX_BYTES)))
+    rec = {"url": url, "host": urllib.parse.urlsplit(url).hostname,
+           "vetted_public": True, "discovered": True}
+    transport = PinnedHTTPSTransport(max_redirects=0, single_address=True)
+    fetched = False
+
+    def identify_kind(response: FetchResponse) -> str:
+        nonlocal fetched
+        fetched = True
+        ctype = normalized_content_type(response.headers)
+        if "html" in ctype:
+            return "dated_web_page"
+        if "json" in ctype:
+            return "web_json"
+        kind = classify_hit({"url": url}, content_type=ctype)["kind"]
+        return "dated_web_page" if kind == "web_page" else kind
+
+    try:
+        with wallclock_alarm(timeout):
+            result, _ = _collect_one(
+                rec, policy={"feed_timeout_seconds": timeout, "feed_max_bytes": max_bytes},
+                clock=clock, now=clock.now(), fetcher=transport.fetch, reddit_budget=1,
+                identify_kind=identify_kind,
+            )
+    except SourceTimeout:
+        return "", 0, "probe_failed"
+    if not fetched:
+        return "", 0, "probe_failed"
+    if not result.healthy or not any(_parse_time(item.get("date")) for item in result.items):
+        return "", 0, "unparseable_source"
+    return rec["kind"], result.count, None
+
+
+def _ensure_adopted_sources(registry, leases, policy, now):
+    if not leases.adopted_sources:
+        return
+    sources = registry["sources"]
+    existing_urls = {}
+    for rec in sources.values():
+        existing_urls.setdefault(rec.get("url"), []).append(rec)
+    for url, lease in leases.adopted_sources.items():
+        if url in existing_urls:
+            for rec in existing_urls[url]:
+                rec["vetted_public"] = True
+            continue
+        kind = lease["source"]["kind"]
+        # Active adoptions already occupy a bounded inferred lease slot.
+        # Keep every existing route and rotate these through the same fetch budget.
+        if registry_add(registry, kind=kind, url=url, provenance="public discovery lease",
+                        interest=lease["goal"], now=now, generic_opt_in=True, leases=leases,
+                        cadence_minutes=policy.get("feed_cadence_minutes", 60), limit=len(sources) + 1):
+            sources[_source_id(kind, url)].update(vetted_public=True, discovered=True)
+
+
+def _collect_adopted_public_reads(policy: dict) -> bool:
+    return bool(policy.get("_adopted_public_reads") or policy.get("adaptive_mode") == "active")
+
+
+def public_feed_collection_enabled(policy: dict, store, now: datetime) -> bool:
+    if policy.get("feeds_enabled", True):
+        return True
+    if not _collect_adopted_public_reads(policy):
+        return False
+    from .leases import LeaseSelection
+
+    return bool(LeaseSelection(store, now).adopted_sources)
+
+
 def collect_public_feeds(
     policy: dict[str, Any],
     clock: Any,
@@ -2907,26 +3040,33 @@ def collect_public_feeds(
     ``feed_max_sources_per_run``. Standalone callers pass ``None`` and keep the
     ordinary-only cap unchanged.
     """
-    if not bool(policy.get("feeds_enabled", True)):
+    feeds_enabled = bool(policy.get("feeds_enabled", True))
+    if not feeds_enabled and not _collect_adopted_public_reads(policy):
         return []
     now = now or clock.now()
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    from .leases import LeaseSelection
+
+    leases = LeaseSelection(store, now)
+    if not feeds_enabled and not leases.adopted_sources:
+        return []
     if fetcher is None:
         # Ordinary feeds use the existing DNS-pinned TLS transport by default;
         # tests continue to inject local fake fetchers.
         from .publictransport import PinnedHTTPSTransport
         fetcher = PinnedHTTPSTransport().fetch
     registry = load_registry(store)
-    from .leases import LeaseSelection
-
-    leases = LeaseSelection(store, now)
     before = copy.deepcopy(registry)
-    ensure_seed_sources(registry, policy, now, leases=leases)
-    topics = discover_topics(context, max_topics=int(policy.get("discovery_topics_cap", 4)))
-    ensure_discovery_sources(registry, topics, policy, now, leases=leases)
+    if feeds_enabled:
+        ensure_seed_sources(registry, policy, now, leases=leases)
+        topics = discover_topics(context, max_topics=int(policy.get("discovery_topics_cap", 4)))
+        ensure_discovery_sources(registry, topics, policy, now, leases=leases)
+    _ensure_adopted_sources(registry, leases, policy, now)
     limit = int(policy.get("max_public_registry", DEFAULT_REGISTRY_LIMIT))
     sources = leases.eligible_sources(registry["sources"].values())
+    if not feeds_enabled:
+        sources = [rec for rec in sources if rec.get("url") in leases.adopted_sources]
     # A revival can put the persisted registry over its admission limit. All
     # admitted live routes still rotate under the existing per-cycle budget.
     if not any(leases.source_status(rec) is True for rec in sources):
@@ -3064,7 +3204,7 @@ def collect_public_feeds(
     # remaining shared public budget/attempt allowance, and never triggers on a
     # transient/rate-limit/deferred observation (see source_maintenance).
     from .source_maintenance import attempt_replacements, maintenance_enabled
-    if maintenance_enabled(policy):
+    if feeds_enabled and maintenance_enabled(policy):
         def _can_attempt() -> bool:
             if overall_budget is not None and overall_budget.remaining() <= MIN_ATTEMPT_SECONDS:
                 return False

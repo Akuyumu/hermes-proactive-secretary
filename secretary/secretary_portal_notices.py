@@ -363,6 +363,18 @@ def _observations_receipt() -> dict[str, Any]:
         for field in _OBSERVATION_FIELDS:
             item[field] = record.get(field)
         observations.append(item)
+    public_refs = {item["ref"] for item in observations if item["kind"] == "feed" and item["ref"]}
+    if public_refs:
+        from proactive_pilot.leases import lease_state
+        from proactive_pilot.publicfeeds import leased_read_links
+
+        try:
+            links = leased_read_links(store, lease_state(store)["leases"].values(), public_refs)
+        except (CorruptStateError, OSError, ValueError, KeyError, TypeError):
+            links = {}
+        for item in observations:
+            if item["kind"] == "feed" and (urls := links.get(item["ref"])):
+                item["public_read"] = {"evidence_receipt": item["ref"], "urls": urls}
     return {
         "ok": True,
         "status": "ok",
