@@ -145,21 +145,18 @@ class SkillRoutingTests(unittest.TestCase):
         prompt = portal.PROMPT
         for sentence in (
             "You may act on your own initiative inside these three tiers.",
-            "at most three new watches per run, each with a reason and an expiry",
-            "let expired ones close themselves",
+            "at most three new watches per run, each with a check hint and a reason",
+            "The tool supplies an expiry when you omit it",
             "as a draft with `secretary_draft` `stage`",
-            "drafts sit in the pending directory until the owner approves them",
-            "staging never executes anything",
+            "The owner can review pending drafts in a foreground session",
+            "Staging never executes anything",
             "Draft only when a message genuinely needs the owner's own words",
             "never for acknowledgements, receipts, newsletters, automated notices",
-            "a staged draft announces itself to the owner",
-            "a worthless draft costs attention",
+            "Staging may also propose a notice through the monitoring lane",
             ("Check your budget with `secretary_propose_notice` `budget` "
              "before you choose."),
-            ("It ranks what you send; it never lowers the bar — if nothing "
-             "clears it, stay silent however much budget is left, and never "
-             "send filler to use it up."),
-            "Propose everything else and leave it unexecuted",
+            "Stay silent when nothing warrants a notice, however much budget is left",
+            "Propose other work worth the owner's attention and leave it unexecuted",
             "never copy credentials, account numbers or full brokerage positions",
         ):
             with self.subTest(sentence=sentence):

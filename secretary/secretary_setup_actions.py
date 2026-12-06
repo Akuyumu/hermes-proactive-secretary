@@ -56,6 +56,7 @@ CHALLENGE_KEY = "setup_reset_challenge"
 CONFIRM_PHRASE = "RESET"
 CHALLENGE_TTL_SECONDS = 600
 RESET_REASON = "owner_confirmed_reset_and_onboard"
+MAX_DISPLAYED_PINNED_INTERESTS = 5
 
 # The exact user-facing scope. Kept bounded and free of private values.
 CLEARED_FIELDS = (
@@ -574,13 +575,19 @@ class SetupActions:
         discovery: dict[str, Any] = {"mode": mode}
         try:
             state = lease_state(store, now=self._clock())
+            rows = state["leases"].values()
+            pins = sorted((row["goal"] for row in rows
+                           if row["status"] == "active" and row["origin"] == "owner"),
+                          key=str.casefold)
             discovery["leases"] = {key: state[key] for key in ("pinned", "active", "lapsed")}
-            active_urls = {row["source"]["url"] for row in state["leases"].values()
+            discovery["pinned_interests"] = pins[:MAX_DISPLAYED_PINNED_INTERESTS]
+            discovery["pinned_interests_remaining"] = len(pins) - len(discovery["pinned_interests"])
+            active_urls = {row["source"]["url"] for row in rows
                            if row["status"] == "active"}
             discovery["lapsed_sources"] = [
                 {"id": row["id"], "goal": row["goal"], "status": "lapsed",
                  "reason": row["lapse_reason"]}
-                for row in state["leases"].values()
+                for row in rows
                 if row["status"] == "lapsed" and row["source"]["url"]
                 and row["source"]["url"] not in active_urls
             ][:5]

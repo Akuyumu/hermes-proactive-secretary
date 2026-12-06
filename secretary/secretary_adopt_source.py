@@ -36,11 +36,11 @@ MAX_REASON = 160
 _ELIGIBLE_PROVENANCE = (SEARCH_RESULT, FOUND_IN_CONTENT, LEASED_READ)
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\((?:<([^<>\n]+)>|([^()<>\s]+))\)")
 TOOL_DESCRIPTION = (
-    "During an owned portal run, adopt a URL from a public search result, a link found in fetched "
+    "With public discovery active during an owned portal run, adopt a URL from a public search result, a link found in fetched "
     "public content, or a read of an existing leased source. Pass the receipt issued by the plugin "
     "within this profile's trust boundary. The plugin vets the URL and makes one bounded probe "
     "before granting or reviving a lease. Privately shared links and extract targets are ineligible. "
-    "The owner must name a privately shared source explicitly."
+    "Only the owner can name a privately shared link as a source."
 )
 TOOL_SCHEMA = {
     "name": TOOL_NAME,
@@ -52,7 +52,7 @@ TOOL_SCHEMA = {
             "goal": {"type": "string", "description": "The public interest this source serves."},
             "reason": {"type": "string", "maxLength": MAX_REASON,
                        "description": "A short reason in public wording."},
-            "evidence_receipt": {"type": "string", "description": "Receipt ID of the public read."},
+            "evidence_receipt": {"type": "string", "description": "Plugin-issued receipt ID for the eligible public read."},
         },
         "required": ["url", "goal", "reason", "evidence_receipt"],
         "additionalProperties": False,

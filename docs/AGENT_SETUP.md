@@ -21,7 +21,7 @@ This guide uses no original owner's state, delivery address, credentials or inte
 Ask together, only when not already explicitly established:
 
 1. Delivery: which already authorised channel/chat should receive alerts? Verify its exact destination through the existing gateway. Otherwise use `local`, which saves output without messaging anyone.
-2. Timezone and quiet hours: the shipped defaults are neutral `UTC`, midnight to 08:00, five ordinary alerts per day and a 30-minute cooldown. These are defaults, not an inferred user location or preference.
+2. Timezone and quiet hours. The defaults are `UTC`, midnight to 08:00, a 30-minute cooldown and no deterministic daily count limit.
 3. Coverage: public sources only, or supported, already authorised private connectors too? Discuss which public sources and existing watches are relevant.
 4. Adaptive discovery: whether to enable model-driven public-interest discovery, with the paired privacy review. It is off in the generic defaults and can add model/search usage.
 

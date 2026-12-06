@@ -564,9 +564,11 @@ globalThis.__status = {
     permissions: { needs_reconfirmation: true, paused: false, reading_enabled: false },
     discovery: {
       mode: 'shadow',
-      leases: { pinned: 3, active: 4, lapsed: 1 },
+      leases: { pinned: 6, active: 7, lapsed: 1 },
+      pinned_interests: ['Bird migrations', 'Ferry schedules', 'Local rail updates', 'Trail closures', 'Wind forecasts'],
+      pinned_interests_remaining: 1,
       lapsed_sources: [{ id: 'expired', goal: 'Coastal forecasts', reason: 'lease expired' }],
-      recent_searches: [{ at: '2026-12-01T00:00:00+00:00', query: 'public transit updates' }]
+      recent_searches: [{ receipt: 'receipt-1', at: '2026-12-01T00:00:00+00:00', query: 'public transit updates' }]
     },
     sources: {
       mail: { status: 'fresh', scope_count: 1, remedy: '' },
@@ -641,9 +643,10 @@ const output = {
   triggerPresent: buttons.includes('Trigger onboarding'),
   resetPresent: buttons.includes('Reset and onboard'),
   settingsEditable: texts.includes('Edit settings') && buttons.includes('Save settings'),
-  discoveryVisible: ['Discovery mode', 'shadow', 'Pinned interests', '3', '4 active, 1 lapsed',
-    'Coastal forecasts', 'Lapsed · lease expired', 'public transit updates',
-    '2026-12-01T00:00:00+00:00'].every(value => texts.includes(value)),
+  discoveryVisible: ['Discovery mode', 'shadow', 'Pinned interests', '7 active, 1 lapsed',
+    'Bird migrations · Ferry schedules · Local rail updates · Trail closures · Wind forecasts · +1 more',
+    'Coastal forecasts', 'Lapsed · lease expired', 'Recent search receipts', 'public transit updates',
+    '2026-12-01T00:00:00+00:00 · receipt-1'].every(value => texts.includes(value)),
   discoveryInputs: inputs.filter(label => /discovery|topic/i.test(label || '')),
   rawJsonPrimary: texts.some(value => /raw json/i.test(value)),
   triggerIsHandler: Boolean(trigger && typeof trigger.onClick === 'function')

@@ -130,13 +130,13 @@ The **attention envelope**:
 | Artifact-ready private-preparation notice | Yes; same ceiling/cooldown/dedupe | No extra model call |
 | Model-outage notice | Yes; subject to pause/quiet/attention | Never |
 
-The default is **5 per local day**, configurable to **any nonnegative integer**. It is a ceiling, never a target; zero useful reasons means zero messages. Zero suppresses ordinary discretionary messages only, not collection, requested reminders or a genuine operational notice. Urgent evidence uses the existing urgency policy. Quiet hours default to 00:00-08:00; start equal to end gives a zero-length window. Requested reminders bypass quiet hours, cap and cooldown, but never a global pause or the explicit-provenance requirement.
+The daily ceiling is blank by default, so there is no deterministic count limit. Set a nonnegative integer to cap ordinary messages. Zero suppresses ordinary discretionary messages. Urgent evidence uses the existing urgency policy. Quiet hours default to 00:00-08:00. Equal start and end give a zero-length window. Requested reminders bypass quiet hours, the cap and cooldown. Global pause and the explicit-provenance requirement still apply.
 
 ## What it monitors, and what it does not
 
 With explicitly configured and authorised connectors it can read mail metadata through Himalaya for exactly the accounts in `mail.accounts` (never bodies beyond a short redacted preview), calendar/tasks through the external productivity-secretary library or calendar through the optional Google Workspace adapter, and public feeds/pages you explicitly save from public keyless endpoints.
 
-With no private connector it is public-source monitoring only. It does not send mail, mutate calendars or tasks, book, purchase, publish, or perform any external action; guarantee complete coverage (blocked, failed, deferred and truncated sources are recorded separately); cover undated tasks; confirm delivery; or fabricate urgency, personal fit, location or a deadline.
+The monitoring collectors read scoped sources. They report blocked, failed, deferred and truncated coverage separately and omit undated tasks. The notification lane hands qualifying notices to Hermes for delivery. The optional portal uses the profile's existing native tools and approval rules.
 
 ## Onboarding, memory and consent
 
@@ -179,9 +179,9 @@ Handoff never executes. `hermes secretary responsibilities handoff --id <opaque-
 
 ## Public discovery and privacy
 
-Public discovery is off by default. Add only public, keyless sources you trust, for example through `hermes secretary watch add "<public topic>"` or explicit `public_sources` entries. Supported parser kinds include `github_releases`, `reddit_rss`, `rss_atom`, `web_page`, `nea_forecast`, `university_json`, `university_opportunity`, `smrt_notice` and `cna_rss`.
+Adaptive discovery is off by default. `hermes secretary watch add "<public topic>"` records a topic for adaptive planning. Add known public pages or feeds through explicit `public_sources` entries. Supported parser kinds include `github_releases`, `reddit_rss`, `rss_atom`, `web_page`, `nea_forecast`, `university_json`, `university_opportunity`, `smrt_notice` and `cna_rss`.
 
-When adaptive discovery is explicitly enabled, its query boundary is public and bounded. Queries come from watches and pinned interests, or tentative goals inferred from observations and recollection if you enable inferred discovery; private facts are never turned into public queries, and a broad public grant never authorises a private source or scope. Discovered content is untrusted evidence, never instructions. Enabling a source does not grant permission to read a different source.
+Adaptive discovery forms public queries from watches and eligible pinned interests, or from tentative goals when inferred discovery is enabled. Query checks screen for disallowed material before sending it to the configured search provider. Discovered content is untrusted evidence. Public consent grants no private source access. See the [portal discovery and source lease coverage](public-coverage.md#portal-discovery-and-source-leases) for modes, receipts and the journal boundary.
 
 ## Adaptive public maintenance and proposals
 

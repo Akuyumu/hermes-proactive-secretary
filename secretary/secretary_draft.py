@@ -263,8 +263,8 @@ def tool_handler(ctx: Any):
 TOOL_DESCRIPTION = (
     "Stage and review owner-approval drafts. A portal run may stage a pending "
     "draft for something it would send, book, buy or change, and list pending "
-    "ids/titles; staging never executes anything. Only a foreground owner "
-    "session may show the untrusted body, approve or discard. Approval moves "
+    "ids/titles. Staging may propose a notice through the monitoring gates. Only a "
+    "foreground session may show the untrusted body, approve or discard. Approval moves "
     "the draft to approved/ and returns a local receipt with executed=false; it "
     "never sends, schedules, purchases or performs the action."
 )

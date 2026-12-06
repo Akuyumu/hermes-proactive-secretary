@@ -877,7 +877,9 @@ def tool_handler(ctx: Any):
 
 
 TOOL_DESCRIPTION = (
-    "Create, inspect, or stop a follow-up. Filing is cheap and reversible, so "
+    "Create, inspect, or stop a follow-up. In an owned portal run, use due to list due "
+    "follow-ups or create to file an agent watch with a reason and check hint. "
+    "In the foreground, filing is reversible, so "
     "infer the owner's watch intent from the current private human turn (or an "
     "explicit request) rather than waiting for a phrase list; only an explicit "
     "retraction such as \"don't watch\" or \"never mind\" vetoes creation. If the "
@@ -887,9 +889,9 @@ TOOL_DESCRIPTION = (
     "new access or authority. To stop, use an exact id in the current turn or a "
     "unique matching active/awaiting watch; if the target is ambiguous, ask one "
     "short clarifying question and write nothing. A plain \"done\" (complete) "
-    "closes the resolved follow-up with the existing owner_confirmed reason; when "
-    "the delivered notice carries a topic, close that topic through the guidance "
-    "tool instead. An exact owner_receipt reference "
+    "closes the resolved follow-up with the existing owner_confirmed reason. "
+    "Use secretary_acknowledge for exact short replies to delivered notices. "
+    "An exact owner_receipt reference "
     "shown for an emitted-unconfirmed one-shot may be confirmed only by the "
     "owner's explicit acknowledgment of that exact reference in the current "
     "private turn; that records an owner-confirmed outcome, not transport "
@@ -929,8 +931,8 @@ TOOL_SCHEMA: dict[str, Any] = {
             "minLength": 1,
             "maxLength": 200,
             "description": (
-                "Required when creating. Bounded owner data describing WHAT to check, "
-                "not just a page or location; it never grants access or authority. Ask "
+                "Required when creating. Describe what to check and what counts as a match. "
+                "It never grants access or authority. In the foreground, ask "
                 "one short clarifying question if it cannot be inferred from the actual "
                 "owner turn."
             ),

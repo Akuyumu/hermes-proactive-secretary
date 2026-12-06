@@ -740,7 +740,7 @@ function SettingsEditor({ ctx, statusQuery }) {
           switchField('mail_enabled', 'Check mail', 'Only after an account is separately connected and scoped. Turning this on does not connect an account.'),
           switchField('calendar_enabled', 'Check calendar', 'Only after an account is separately connected and scoped.'),
           switchField('tasks_enabled', 'Check tasks', 'Only after a list is separately connected and scoped.'),
-          switchField('public_feeds', 'Allow public-source checks', 'Reads only the public sources you listed; it adds no sources by itself.'),
+          switchField('public_feeds', 'Allow public-source checks', 'Enables configured public-source checks. Discovery and leased sources have separate controls.'),
           switchField('obligations', 'Check mail for due payments and orders', 'Uses accounts you already connected.')
         ]
       }),
@@ -749,22 +749,30 @@ function SettingsEditor({ ctx, statusQuery }) {
         children: [
           jsx('h4', { className: 'font-medium', children: 'Discovery' }),
           jsx(ListRow, { title: 'Discovery mode', description: discovery.mode || 'Unavailable' }),
-          jsx(ListRow, { title: 'Pinned interests', description: discovery.leases ? String(discovery.leases.pinned) : 'Unavailable' }),
           jsx(ListRow, {
-            title: 'Source leases',
+            title: 'Pinned interests',
+            description: Array.isArray(discovery.pinned_interests)
+              ? (discovery.pinned_interests.length
+                  ? discovery.pinned_interests.join(' · ') +
+                    (discovery.pinned_interests_remaining ? ` · +${discovery.pinned_interests_remaining} more` : '')
+                  : 'No pinned interests.')
+              : 'Unavailable'
+          }),
+          jsx(ListRow, {
+            title: 'Leases',
             description: discovery.leases ? `${discovery.leases.active} active, ${discovery.leases.lapsed} lapsed` : 'Unavailable'
           }),
           ...(discovery.lapsed_sources || []).map(source => jsx(ListRow, {
             title: source.goal,
             description: `Lapsed · ${source.reason}`
           }, source.id)),
-          jsx('h5', { className: 'font-medium', children: 'Recent searches' }),
+          jsx('h5', { className: 'font-medium', children: 'Recent search receipts' }),
           Array.isArray(discovery.recent_searches)
             ? (discovery.recent_searches.length
-                ? discovery.recent_searches.map(({ at, query }, index) => jsx(ListRow, {
+                ? discovery.recent_searches.map(({ receipt, at, query }) => jsx(ListRow, {
                     title: query,
-                    description: at
-                  }, `${at}-${index}`))
+                    description: `${at} · ${receipt}`
+                  }, receipt))
                 : jsx('p', { children: 'No searches recorded.' }))
             : jsx('p', { children: 'Search history unavailable.' })
         ]
@@ -773,7 +781,7 @@ function SettingsEditor({ ctx, statusQuery }) {
         className: 'space-y-1',
         children: [
           jsx('h4', { className: 'font-medium', children: 'Advanced' }),
-          switchField('discovery_privacy_review', 'Extra privacy review for discovery', 'An optional semantic check, not a permission.'),
+          switchField('discovery_privacy_review', 'Extra privacy review for discovery', 'Requires a semantic check for inferred adaptive goals and public source replacement queries.'),
           switchField('discovery_inferred_goals', 'Allow guessed public goals', 'Inferred goals never become a standing permission.'),
           textField('collector_budget_seconds', 'Collection time limit (seconds)', 'Bound on one collection run.', 'number'),
           textField('max_candidates_per_kind', 'Most candidates kept per kind', 'A packet-size limit, not a result promise.', 'number'),

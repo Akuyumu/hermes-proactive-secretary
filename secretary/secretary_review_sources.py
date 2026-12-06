@@ -26,7 +26,7 @@ REVIEW_SCHEMA = {
 RENEW_SCHEMA = {
     "name": RENEW_NAME,
     "description": (
-        "Renew or revive a reviewable source during an owned portal run. The collector reads it "
+        "With public discovery active, renew or revive a reviewable lease during an owned portal run. The collector reads it "
         "once and requires new dated evidence. Explain why the source is worth keeping in short public wording."
     ),
     "parameters": {

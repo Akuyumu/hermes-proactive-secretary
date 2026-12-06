@@ -20,7 +20,7 @@ Answer a notice the way you would answer a person: `done` when handled, `stop` t
 
 **A notice lane.** Monitoring collects from enabled sources, keeps what changed, and gates each candidate. `hermes secretary status` reports checks, skips and coverage gaps.
 
-**Requested reminders.** "Remind me on Thursday about the parcel" is stored and delivered through your normal Hermes channel. No model calls, so it keeps working while ordinary notices are quiet or capped.
+**Requested reminders.** "Remind me on Thursday about the parcel" can be stored as a requested reminder. Dispatch uses your configured Hermes route without a model call and can run during ordinary quiet hours or after the ordinary cap.
 
 **An optional background agent.** With `--with-portal`, a scheduled Hermes session keeps follow-ups with an expiry, investigates, proposes one bounded notice through the gates, and stages drafts. `--with-preparation` adds a script job for briefings and draft skeletons; it is off until you enable it and choose scopes.
 
@@ -47,7 +47,7 @@ The two plugin commands install it; `doctor` checks the result. Pin a reviewed r
 
 ## First run
 
-Choosing what it may read happens in chat. On a fresh profile, send any message in a one-to-one chat and the interview starts; `/secretary setup` resumes it later. It asks for timezone, one delivery route, daily ceiling, quiet hours, autonomy and sources, and arms nothing.
+Choosing what it may read happens in chat. On a fresh profile with plugin state available, the first eligible one-to-one message can invite you to the interview. Use `/secretary setup` to start or resume it. It asks for timezone, one delivery route, daily ceiling, quiet hours, autonomy and sources. Job setup is separate.
 
 Then arm the jobs:
 
@@ -78,25 +78,29 @@ A global pause is absolute: reminders stay registered but are not read or sent u
 
 | Tool | Purpose |
 |---|---|
-| `secretary_onboarding` | Inspect and confirm setup |
-| `secretary_context` | List, update or revoke context notes |
+| `secretary_onboarding` | Inspect, preview and confirm onboarding settings |
+| `secretary_context` | List, show, update or revoke expiring advisory context |
 | `secretary_responsibility` | Manage an accepted commitment |
-| `secretary_propose_notice` | Propose one bounded notice |
-| `secretary_followup` | Create, inspect or stop follow-ups |
-| `secretary_draft` | Stage a draft for approval |
-| `secretary_guidance` | Close or reopen a topic |
-| `secretary_acknowledge` | Record `done`, `later` or `stop` |
-| `secretary_discovery_search` | Search using a public phrase and journal the query once per owned portal run |
-| `secretary_adopt_source` | Start a source lease with eligible public provenance from a profile-local plugin receipt |
+| `secretary_propose_notice` | Queue one bounded notice or inspect the budget and pending observations. Acknowledge observations by exact revision |
+| `secretary_followup` | File and manage follow-ups in the foreground, or file agent watches and check due work in the portal |
+| `secretary_draft` | Stage a draft in the portal for foreground review. Approval records the decision without executing it |
+| `secretary_guidance` | List existing guidance or propose closing or reopening a topic for owner confirmation |
+| `secretary_acknowledge` | Apply an exact foreground `done`, `later` or `stop` reply |
+| `secretary_discovery_search` | Search using a general public phrase once per attested owned portal run |
+| `secretary_adopt_source` | With discovery active, adopt an eligible public URL using a receipt issued by the plugin within the profile's trust boundary |
 | `secretary_review_sources` | List up to ten leases that need review |
-| `secretary_renew_source` | Renew or revive a reviewable source with fresh dated evidence in an owned portal run |
-| `secretary_interest` | Keep or dismiss an existing interest at the owner's explicit request |
+| `secretary_renew_source` | With discovery active, renew or revive a reviewable source with fresh dated evidence in an owned portal run |
+| `secretary_interest` | Keep or dismiss an existing interest on an explicit foreground owner request. Refuses changes based on thanks, silence, a snooze or a question that only asks about the interest |
 
 `secretary_acknowledge` writes only from an attested foreground turn of your profile; it refuses scheduled runs, delegated children and replayed transcripts.
 
+For `secretary_discovery_search`, the secretary's discovery searches are journaled before dispatch. The search provider receives the sanitized query. Native tool activity and the monitoring lane's separate adaptive searches fall outside this guarantee. A privately shared link cannot be adopted and can only be named as a source by the owner. [Public coverage and source leases](docs/public-coverage.md#portal-discovery-and-source-leases).
+
 ## Settings
 
-Settings live in the Desktop plugin page and in validated configuration (`hermes secretary configure show`): delivery, sources, cadence and model route, and preparation scopes. Sources are off by default, and an empty public source list means no public coverage. Invalid values are rejected; an explicit empty value stays distinct from an unset one.
+Settings live in the Desktop plugin page and in validated configuration (`hermes secretary configure show`). The controls cover delivery, sources, cadence, model routing and preparation scopes. Source checks are off by default. An empty public source list supplies no configured feeds. Invalid values are rejected, and an explicit empty value stays distinct from an unset one.
+
+The read-only Discovery panel shows the mode, up to five pinned interest labels with a remainder count, active and lapsed lease counts, and recent search receipts. The active count includes owner pins. Verified seed health requires a successful read.
 
 ## What it will not do
 
@@ -113,7 +117,7 @@ Settings live in the Desktop plugin page and in validated configuration (`hermes
 
 ## Data and upgrades
 
-Runtime state lives in the profile's `plugin-data/hermes-proactive-secretary/`: configuration, preferences, reminders, follow-ups, ledgers and drafts. `disable` preserves it. Upgrading from 1.1.x needs no migration; existing stores and stored jobs are reused.
+Runtime state lives in the profile's `plugin-data/hermes-proactive-secretary/` and includes configuration, preferences, reminders, follow-ups, ledgers and drafts. `disable` preserves it. On upgrade, the plugin can import saved legacy topic labels as owner pins. Review the [installation and upgrade guide](docs/INSTALLATION.md).
 
 ## Uninstall and reinstall
 

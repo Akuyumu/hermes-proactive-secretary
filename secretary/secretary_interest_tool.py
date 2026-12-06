@@ -18,9 +18,11 @@ from .secretary_responsibilities import latest_turn
 
 TOOL_NAME = "secretary_interest"
 TOOL_DESCRIPTION = (
-    "Keep or dismiss an existing interest. Call only when the owner actually says they "
-    "no longer want something or asks for it again. Acknowledgement, thanks, silence, "
-    "an unrelated reply or a snooze are not dismissals. For 'I don't wanna see this', "
+    "Keep or dismiss an existing interest only from the owner's current private foreground turn. "
+    "The owner must explicitly say they no longer want it or explicitly ask to keep it. "
+    "If the owner asks for it again, use keep. The tool refuses changes based on acknowledgement, "
+    "thanks, silence, a snooze, or a question that only asks about the interest. "
+    "For 'I don't wanna see this', "
     "pass 'this' as the interest and use a known notice_reference if available. "
     "The reply or delivery record must identify one interest."
 )

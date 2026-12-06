@@ -20,15 +20,15 @@ Decide the surface from the user's words before reaching for any tool:
 | User says | Do |
 |---|---|
 | follow up on / watch / track / notify me / let me know when / keep an eye on | `secretary_followup` with `action="create"` — this is the secretary's own store |
-| stop raising it / I'm done with X / exams are over / don't need that any more | `secretary_guidance` with `action="close"` and the owner's own labels — the notice lane then refuses matching topics deterministically |
+| stop raising a named topic / exams are over | Propose `secretary_guidance` with `action="close"` and the owner's labels. Apply it only after the owner confirms with the exact returned sentence |
+| keep or dismiss an existing interest | Use `secretary_interest` on the current private foreground owner turn. Thanks, silence, a snooze or a question that only asks about the interest do not change it |
 | remind me at/on <time or event> | the requested-reminders surface (`hermes secretary reminders`) |
 | set up / tune / pause / troubleshoot proactive alerts | the onboarding and status commands (`/secretary setup`, `/secretary status`, `secretary_onboarding`) |
 | anything else that sounds like a recurring check | **never a cron job** — cron is not the secretary's API |
 
 **Do not create a cron job for a follow-up request.** The secretary's existing wake
-already carries due follow-ups, so adding a watch must not touch schedules. Cron
-is only the plugin's own installed monitoring/reminder machinery; it is never
-the way to record a user's watch.
+can carry due follow-ups if the optional portal job is enabled. Filing a watch
+does not create or arm a schedule.
 
 ## Answering a delivered notice
 
@@ -89,9 +89,29 @@ If the intent is genuinely unclear, the correct move is **one plain confirming q
 ## After filing
 
 Read the store back with `secretary_followup(action="list")` (or `action="inspect"`
-with the returned id) and report the id plus the recorded criteria. State that
-the existing wake will carry it. State honestly that a queued notice is not
-delivery proof — actual delivery belongs to the native scheduler.
+with the returned id) and report the id plus the recorded criteria. An enabled
+portal can check due follow-ups on its existing wake. A queued notice still
+depends on the monitoring gates and native delivery.
+
+## Public discovery and source leases
+
+For `secretary_discovery_search`, the secretary's discovery searches are journaled
+before dispatch. Use a general public phrase in an attested owned portal run. The
+search provider receives the sanitized query. Native tool calls and the separate
+monitoring discovery route fall outside this journal guarantee.
+
+With discovery active, use `secretary_adopt_source` for eligible public URLs
+from a search result, a link found in fetched public content or a leased-source
+read. Pass the receipt issued by the plugin within the profile's trust boundary.
+A privately shared link cannot be adopted and can only be named as a source by
+the owner. Extract targets are also ineligible. Ordinary native connector reads
+can inform the current run. Source leases are for supported public URLs.
+
+Use `secretary_review_sources` to see reviewable leases. In an owned portal run
+with discovery active, `secretary_renew_source` requires fresh dated evidence to
+renew or revive a lease. Unrenewed inferred leases lapse. Use `secretary_interest`
+for explicit foreground keeps or dismissals. It refuses changes based on thanks,
+silence, a snooze or a question that only asks about the interest.
 
 ## What this is
 
@@ -101,10 +121,9 @@ merits interrupting them, and delivers at most a short message through the
 native Hermes scheduler. It also holds explicit, user-requested reminders
 (event-bound or exact-time) in a durable owner-only registry.
 
-It is **read-only over the user's sources**: no calendar/mail/task writes, no
-purchases, no bookings. The evaluator runs with a resolved zero-tool toolset, so
-it can only judge the supplied evidence packet. Silence is the default and is
-always acceptable.
+The collectors read authorised sources. The evaluator runs with a resolved
+zero-tool toolset and judges the supplied evidence packet. The optional portal
+uses the profile's native tools and approval rules. Silence is the default.
 
 ## Setup and onboarding
 

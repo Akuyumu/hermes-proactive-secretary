@@ -21,8 +21,8 @@ the plugin root on `sys.path` and import them by top-level name.
 The plugin is a real Hermes plugin. Its `plugin.yaml` registers:
 
 - a native CLI command group (`hermes secretary`);
-- native tools (`secretary_onboarding`, `secretary_context`, `secretary_responsibility`, `secretary_propose_notice`);
-- a `pre_llm_call` hook;
+- the native tools in the [tool table](../README.md#the-tools-your-agent-gets);
+- the `pre_llm_call` and `transform_tool_result` hooks;
 - an operational skill and ordinary native Desktop settings contributions.
 
 The plugin owns its configuration, policy copies, preferences, reminder registry, scheduler/runner ownership ledgers and preparation artifacts. It does **not** own Hermes's profile memory, permissions, connector credentials or approval system. There is no parallel memory or permission engine.
@@ -38,7 +38,7 @@ Two lanes are distinct:
 
 The portal's native final output stays local. When something warrants the user's attention, the session uses the guarded `secretary_propose_notice` tool to queue a proposal for the existing monitoring lane. A proposal is not completion or delivery. Notice delivery remains subject to quiet hours, cooldowns and the optional daily cap. The portal must not send through two paths.
 
-Setup, settings saves and registration do not arm the portal. Preview and enable are explicit and require a schedule; there is no hidden default cadence. Pause stops later runs but is not a proven hard cancellation of a run already in progress in the native transport.
+`setup --with-portal` or `job enable` explicitly arms the portal. Settings saves and registration leave schedules alone. Preview and enable use the configured cadence when no schedule is supplied. Pause stops later runs but is not a proven hard cancellation of a run already in progress in the native transport.
 
 ## Candidate architecture walkthrough
 
@@ -58,7 +58,7 @@ native script jobs (--no-agent)
   -> optional preparation runner (explicit opt-in)
 
 native normal-agent portal job
-  (preview/enable require an explicit schedule)
+  (explicit schedule or configured cadence)
   -> reads the owning profile's sources, responsibilities, memory and follow-ups
   -> prepares private local work
   -> secretary_followup (due/record_check)
@@ -69,18 +69,16 @@ native normal-agent portal job
 
 ### Entrypoint and native schedule
 
-`__init__.py:45` is the registration boundary. `register(ctx)` binds the native
-CLI context, optionally registers the configured-only model lane, registers the
-skill, the conversation tools and the proposal tool, and registers the
-`portal` CLI group. Registration does not read private sources, send a
+The root `__init__.py` is the registration boundary. `register(ctx)` binds the
+native CLI context, optionally registers the configured-only model lane, and
+registers the skill, native tools and `secretary` CLI group. Registration does
+not read private sources, send a
 message, arm a job or change access. Optional surfaces fail without taking down
 the deterministic CLI.
 
 The native portal lifecycle lives in `secretary/secretary_portal.py:410`. Its actions are
-`preview`, `enable`, `status`, `pause`, `resume` and `remove`. `preview` and
-`enable` require a schedule; there is no hidden default cadence. The job is a
-normal native agent job, not a `--no-agent` script job, and it pins
-`deliver=local` plus `context_from=["self"]`. Setup does not arm the portal.
+`preview`, `enable`, `status`, `pause`, `resume` and `remove`. The job runs a
+normal native agent and pins `deliver=local` plus `context_from=["self"]`.
 Pause stops later runs but is not a proven hard cancellation of a run already
 in progress in the native transport.
 
@@ -89,7 +87,7 @@ in progress in the native transport.
 The work contract in `secretary/secretary_portal.py:29` tells the scheduled session to
 inspect accepted responsibilities, standing instructions, authorised sources,
 prior progress and existing artifacts, and to investigate and prepare private
-work proactively. It may consult active follow-ups through the typed tool; when
+work proactively. It may consult due follow-ups through the typed tool; when
 there are none, or the tool is unavailable, it uses its original initiative
 independently. That independence does not grant new authority, sources,
 spending, credentials or external sends, and follow-ups never create a
@@ -97,12 +95,11 @@ schedule or mutate the per-watch prompt.
 
 ### Shared follow-up tool and data
 
-There is one tool, `secretary_followup`, defined in
-`secretary/secretary_followups.py:34`. Foreground actions (`create`, `list`, `inspect`,
-`stop`) still require a current private human turn and a matching evidence quote
-where one is claimed; background, shared or stale turns are refused. Desktop
-create and stop therefore require a captured private owner turn, or an explicit
-request when no quote is available. Filing is **agent-inferred and reversible**:
+The `secretary_followup` tool is defined in `secretary/secretary_followups.py`.
+Foreground `list` and `inspect` read stored entries. Creation takes a quote
+bound to the current private human turn or explicit request text if no quote
+is available. Stop and complete require a current private human turn. Filing
+is **agent-inferred and reversible**:
 there is no phrase-list gate, because a follow-up is a small text addition to the
 plugin rather than a destructive or scheduled action. The only veto is a narrow,
 literal retraction in the quoted turn ("don't watch", "no need to watch", "never

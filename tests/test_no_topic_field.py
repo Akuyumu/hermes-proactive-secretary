@@ -108,7 +108,8 @@ def test_settings_projection_shows_pins_and_health_not_topics(store, plugin):
         {"id": source["id"], "goal": TOPIC, "status": "lapsed", "reason": "lease expired"},
     ]
     assert discovery["recent_searches"] == [
-        {"at": (at + timedelta(minutes=index)).isoformat(), "query": f"wind forecasts update {index}"}
+        {"receipt": str(index), "at": (at + timedelta(minutes=index)).isoformat(),
+         "query": f"wind forecasts update {index}"}
         for index in range(6, 1, -1)
     ]
     with pytest.raises(setup.SetupActionError, match="Unknown setting"):

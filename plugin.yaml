@@ -115,10 +115,10 @@ config_schema:
     type: bool
     title: Allow public-source checks
     description: >-
-      This only switches on reading the public sources listed below. It adds
-      no sources by itself: with an empty source list, public coverage is
-      still none. Private mail, calendar and tasks need their own switches
-      and authorised accounts.
+      Enables configured public-source checks. An empty list supplies no
+      configured sources. Discovery and leased public sources have separate
+      controls. Private mail, calendar and tasks need their own switches and
+      authorised accounts.
     default: false
   obligations:
     type: bool
@@ -165,9 +165,10 @@ config_schema:
     type: str
     title: Public discovery
     description: >-
-      Choose disabled, shadow (prepare but do not act) or active. It stays
-      disabled unless you choose otherwise. Discovery searches public sources
-      using watches and pinned interests.
+      Disabled by default. Shadow prepares adaptive plans without acquiring
+      sources. Active permits adaptive acquisition and lets an owned portal
+      run adopt or renew eligible public source leases. The portal's one-off
+      public discovery search is available separately in an owned run.
     choices:
       - disabled
       - shadow
@@ -177,8 +178,8 @@ config_schema:
     type: bool
     title: Extra privacy review for discovery
     description: >-
-      Adds an optional semantic check before a public discovery result is
-      used. It is not a permission and does not read private accounts.
+      Requires a semantic check for inferred adaptive goals and public source
+      replacement queries. It grants no account access.
     default: false
   discovery_inferred_goals:
     type: bool

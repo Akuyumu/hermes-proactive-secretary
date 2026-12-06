@@ -124,7 +124,7 @@ def journaled_read(store, receipt: str) -> tuple[dict[str, str], set[str]]:
 
 
 def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
-    """Project the newest search times and public queries without result data."""
+    """Project the newest pre-dispatch search receipts without result data."""
     recent = deque(maxlen=limit)
     try:
         with open(store.root / JOURNAL_NAME, "rb", opener=_journal_opener) as journal:
@@ -136,11 +136,14 @@ def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
                     row = json.loads(line)
                     if not isinstance(row, dict) or row.get("outcome") != "pending":
                         continue
+                    receipt = row["receipt"]
+                    if not isinstance(receipt, str) or not receipt:
+                        continue
                     at = datetime.fromisoformat(row["at"]).isoformat()
                     query = prepare_query(row["query"], purpose="status")
                 except (KeyError, TypeError, ValueError):
                     continue
-                recent.append({"at": at, "query": query})
+                recent.append({"receipt": receipt, "at": at, "query": query})
     except FileNotFoundError:
         pass
     return list(reversed(recent))

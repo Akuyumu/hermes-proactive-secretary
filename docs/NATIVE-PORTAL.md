@@ -8,8 +8,8 @@ create or update the job.
 
 ## Opt-in command flow
 
-Preview first. A schedule is required for preview and enable; the plugin adds no
-hidden cadence of its own.
+Preview first. An explicit schedule takes precedence. Without one, preview and
+enable use the configured portal cadence, which defaults to three hours.
 
 ```bash
 hermes secretary job preview --schedule "<schedule>"
@@ -149,6 +149,15 @@ enforcement or a sandbox. It does not imply that every MCP write is gated: nativ
 MCP tools retain full trust outside `cron_mode`, and the existing approval path
 still governs consequential effects. Skills and workdir remain optional native
 pins, not requirements of the contract.
+
+## Discovery compatibility
+
+The portal uses the host's attested cron execution identity for discovery
+search, adoption and renewal. Native web result receipts also depend on the
+host exposing the corresponding result hook. General native connector reads
+use the profile's existing access. Recurring lease reads use supported public
+collectors. Interest dismissals require the owner's current private foreground
+turn. The public coverage notes describe the [lease lifecycle and search journal boundary](public-coverage.md#portal-discovery-and-source-leases).
 
 ## Daily cap
 

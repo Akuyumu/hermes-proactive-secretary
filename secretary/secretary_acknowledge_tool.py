@@ -33,9 +33,9 @@ TOOL_NAME = "secretary_acknowledge"
 TOOL_DESCRIPTION = (
     "Apply the owner's short reply to a notice or reminder: 'later <n>' / "
     "'later until <when>' snoozes, 'done' closes the topic or confirms the "
-    "follow-up, 'stop' closes that item only (never a global mute). Use only "
-    "when the owner's current message is exactly one of those answers; anything "
-    "else is refused and changes nothing."
+    "follow-up, 'stop' closes that item only (never a global mute). Requires an "
+    "attested foreground owner turn whose current message is exactly one of those "
+    "answers. Refusals leave state unchanged."
 )
 TOOL_SCHEMA: dict[str, Any] = {
     "type": "object",

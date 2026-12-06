@@ -62,14 +62,14 @@ Before enabling the portal, arm the normal monitoring and reminder schedules tha
 hermes secretary setup --deliver local
 ```
 
-Normal `setup` creates those schedules; `--deliver local` keeps output local rather than sending it externally. Review your sources and preferences first, and keep private sources off until you explicitly consent to them. The background portal itself remains separately opt-in. Preview a schedule first, then enable it explicitly. This is an example schedule — every two hours — not a built-in default:
+Normal `setup` creates those schedules. `--deliver local` keeps output local. Review your sources and preferences first, and keep private sources off until you explicitly consent to them. Opt in to the background portal with `setup --with-portal` or `job enable`. The following commands use an explicit two-hour schedule. Without `--schedule`, they use the configured portal cadence, which defaults to three hours.
 
 ```bash
 hermes secretary job preview --schedule "0 */2 * * *"
 hermes secretary job enable --schedule "0 */2 * * *"
 ```
 
-Setup does not activate the portal by itself. You can inspect, pause or resume only the portal with:
+Use these commands to inspect, pause or resume the portal job independently.
 
 ```bash
 hermes secretary job status

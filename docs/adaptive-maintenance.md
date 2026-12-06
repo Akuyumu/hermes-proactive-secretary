@@ -35,8 +35,10 @@ Rules:
 - A same-topic search hit is not an equivalent. Candidates come from the existing
   bounded, vetted broad-discovery path (`discovery.py`) and its public DNS/TLS
   checks, not from fixed GitHub/Reddit substitution.
-- Before any search, the outbound query is rechecked by the existing structural
-  public-query privacy boundary. Private facts never become maintenance queries.
+- Before a maintenance search, the outbound query passes structural checks and
+  the semantic review when configured. The search provider receives the query.
+  The [portal tool's pre-dispatch journal](public-coverage.md#portal-discovery-and-source-leases)
+  covers a separate search path.
 - A strict zero-tool structured decision on the existing model lane must verify
   SAME purpose, authority class and date/deadline scope against fetched evidence.
   If the strict lane is missing or uncertain, nothing is adopted. Official
