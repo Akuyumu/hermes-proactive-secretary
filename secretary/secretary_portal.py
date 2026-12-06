@@ -84,7 +84,7 @@ PROMPT = (
     "ineligible. Only the owner can name a privately shared link as a source. At each wake, call "
     "`secretary_review_sources`. With public discovery active, use `secretary_renew_source` "
     "on listed sources that still serve their goal, within the renewal budget. The tool "
-    "checks the source for fresh dated evidence. Let the rest lapse. "
+    "checks the source for fresh dated evidence: history, not new evidence. Let the rest lapse. "
     "Reviewable lapsed sources can be revived when their goal returns. When an "
     "approved source, capability or routine expires or fails in a way a simple "
     "replacement cannot fix, do not only report the failure: investigate a "
