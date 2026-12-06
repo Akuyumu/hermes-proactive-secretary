@@ -29,6 +29,8 @@ MAX_LIMIT = 10
 SEARCH_RESULT = "search_result"
 FOUND_IN_CONTENT = "found_in_content"
 LEASED_READ = "leased_read"
+_URL_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_PERCENT_ENCODED = re.compile(r"%([0-9A-Fa-f]{2})")
 _WORD_RE = re.compile(r"[^\W_]+")
 _IDENTIFIER_RE = re.compile(
     r"(?:\b[a-z][a-z0-9+.-]*:)?//\S+"
@@ -84,6 +86,14 @@ def _journal_opener(path: str, flags: int) -> int:
     return fd
 
 
+def _normalize_percent_encoding(text: str) -> str:
+    """Decode unreserved percent escapes and uppercase every other escape."""
+    def replace(match):
+        char = chr(int(match.group(1), 16))
+        return char if char in _URL_UNRESERVED else f"%{match.group(1).upper()}"
+    return _PERCENT_ENCODED.sub(replace, text)
+
+
 def canonical_url(u: str) -> str:
     """Normalize URL variants for provenance exclusions."""
     if not isinstance(u, str) or any(char.isspace() for char in u):
@@ -101,11 +111,12 @@ def canonical_url(u: str) -> str:
         host = f"{host}:{port}"
         scheme = parsed.scheme
     query = []
-    for param in parsed.query.split("&"):
+    for param in _normalize_percent_encoding(parsed.query).split("&"):
         key = unquote_plus(param.partition("=")[0]).lower()
         if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
             query.append(param)
-    return parsed._replace(scheme=scheme, netloc=host, path=parsed.path.rstrip("/"),
+    return parsed._replace(scheme=scheme, netloc=host,
+                           path=_normalize_percent_encoding(parsed.path).rstrip("/"),
                            query="&".join(query), fragment="").geturl()
 
 

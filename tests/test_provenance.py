@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import timedelta
 from unittest.mock import Mock
 
@@ -61,6 +62,26 @@ def test_returned_page_cannot_certify_a_variant_of_its_own_url(env):
     receipt = _extract_receipt(env, ["https://wind.example/redirect"], [{
         "url": f"{URL}/?utm_source=redirect", "content": f"[Wind forecast]({URL})",
     }])
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
+def test_extract_target_with_encoded_unreserved_character_excludes_its_plain_self_link(env):
+    target = "https://wind.example/%66orecast.xml"
+    receipt = _extract_receipt(env, [target], [{
+        "url": target, "content": f"[Wind forecast]({URL})",
+    }])
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
+def test_search_result_row_matching_its_requested_url_in_encoded_form_is_not_eligible(env):
+    encoded = "https://wind.example/%66orecast.xml"
+    transformed = env.hooks["transform_tool_result"](
+        tool_name="web_search", args={"query": GOAL}, status="ok",
+        result={"success": True, "url": URL, "data": {"web": [{"url": encoded}]}})
+    receipt = json.loads(transformed)["evidence_receipt"]
+    assert search.journaled_read(env.store, receipt)[0] == {}
     _assert_ineligible(env.adopt(receipt), "not independently found")
     assert env.calls == []
 
@@ -193,6 +214,22 @@ def test_lease_that_expires_during_probe_cannot_authorize_adoption(env, monkeypa
 
     monkeypatch.setattr(publicfeeds, "probe_public_source", probe_then_expire)
     _assert_ineligible(env.adopt(result.items[0]["ref"]), "source is no longer watched")
+    assert set(leases.lease_state(env.store)["leases"]) == {lease["id"]}
+
+
+def test_lease_that_expires_while_the_writer_waits_cannot_authorize_adoption(env, monkeypatch):
+    lease, result = _cached_read(env)
+    writer = leases._writer
+
+    @contextmanager
+    def expire_then_lock(store):
+        env.store.clock._now += timedelta(days=7)
+        with writer(store) as opened:
+            yield opened
+
+    monkeypatch.setattr(leases, "_writer", expire_then_lock)
+    _assert_ineligible(env.adopt(result.items[0]["ref"]), "source is no longer watched")
+    assert [url for url, _ in env.calls] == [URL]
     assert set(leases.lease_state(env.store)["leases"]) == {lease["id"]}
 
 

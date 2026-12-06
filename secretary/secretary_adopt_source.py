@@ -40,7 +40,7 @@ TOOL_DESCRIPTION = (
     "public content, or a read of an existing leased source. Pass the receipt issued by the plugin "
     "within this profile's trust boundary. The plugin vets the URL and makes one bounded probe "
     "before granting or reviving a lease. Privately shared links and extract targets are ineligible. "
-    "Only the owner can name a privately shared link as a source."
+    "A private share alone is not evidence, but the owner can still name the link as a source."
 )
 TOOL_SCHEMA = {
     "name": TOOL_NAME,

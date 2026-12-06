@@ -475,8 +475,10 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
     A renewal of an expired lease is an explicit revive. The host execution
     reference shares the renewal budget across individual tool calls.
     """
+    supplied_now = now is not None
     now = _now(store, now)
     with _writer(store) as (directory, data):
+        authority_now = _now(store, None) if not supplied_now else now
         _check_revision(data, revision)
         goal = owner_interest_label(goal, private_context=private_context, max_chars=400)
         source = _source(source)
@@ -486,11 +488,11 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
             if action not in {"grant", "revive"} or not source["url"] or authority != ADOPTION_AUTHORITY:
                 raise LeaseError("adoption requires a public discovery grant or revival")
             if adoption_read_sources and not active_read_source(
-                data["leases"].values(), adoption_read_sources, now=now,
+                data["leases"].values(), adoption_read_sources, now=authority_now,
             ):
                 raise AdoptionRefused("source_no_longer_watched")
             lapsed = check_adoption(data["leases"].values(), url=canonical_source_url(source["url"]),
-                                    run=adoption_run, now=now)
+                                    run=adoption_run, now=authority_now)
             if (action == "grant" and lapsed is not None
                     or action == "revive" and (prior is None or lapsed is not prior)):
                 raise LeaseConflict("source adoption changed during the read")

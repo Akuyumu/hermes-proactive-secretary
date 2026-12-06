@@ -62,11 +62,12 @@ and maintenance search paths are outside the pre-dispatch journal guarantee.
 Eligible adoption provenance is a search result (`search_result`), a link found
 in fetched content (`found_in_content`), or a read of a leased source
 (`leased_read`). An extract target is ineligible even when the returned content
-links back to it. The plugin's provenance checks cannot certify a link from the
-private share alone. The owner can still name the link as a source. Native
-connector reads can contribute evidence to the current portal run. Recurring
-lease reads require a supported public URL and collector. Arbitrary connector
-resources are outside that lease coverage.
+links back to it, including when the two URLs differ only by percent-encoding
+of unreserved characters. The plugin's provenance checks cannot certify a link
+from the private share alone. The owner can still name the link as a source.
+Native connector reads can contribute evidence to the current portal run.
+Recurring lease reads require a supported public URL and collector. Arbitrary
+connector resources are outside that lease coverage.
 
 The read-only Discovery panel shows the mode, up to five pinned interest labels
 with a remainder count, lease counts, lapsed source details and up to five
