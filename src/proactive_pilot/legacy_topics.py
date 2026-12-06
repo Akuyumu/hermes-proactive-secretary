@@ -215,8 +215,72 @@ def _host_settings_lock(path):
     return locked()
 
 
-def _remove_host_topics(native, path, inputs, *, lock):
+def _host_unsetter(native):
+    """Find an explicit host writer for removing one plugin setting, if any."""
+    from hermes_cli.plugins_context import PluginContext
+
+    if not isinstance(native, PluginContext):
+        return None
+    for name in ("unset_config", "remove_config", "delete_config",
+                 "unset_plugin_setting", "remove_plugin_setting",
+                 "delete_plugin_setting"):
+        method = getattr(native, name, None)
+        if callable(method):
+            return lambda key: method(key)
+
+    modules = []
+    for module_name in ("plugins_state", "plugins_settings", "config"):
+        try:
+            module = __import__(f"hermes_cli.{module_name}", fromlist=["*"])
+        except ImportError:
+            continue
+        modules.append(module)
+    for module in modules:
+        for name in ("unset_plugin_setting", "remove_plugin_setting",
+                     "delete_plugin_setting"):
+            function = getattr(module, name, None)
+            if callable(function):
+                def unset(key, _function=function):
+                    _function(native.plugin_id, tuple(key.split(".")))
+                return unset
+    return None
+
+
+def _remove_host_topics(native, path, inputs, *, lock, unset=None):
     from hermes_cli import config as host_config, managed_scope
+
+    expected = set(item.identity for item in inputs)
+    if unset is not None:
+        with lock as acquired:
+            if acquired is False:
+                return "cleanup_deferred"
+            raw = host_config.read_user_config_raw(path)
+            sections = list(_host_sections(native, path, raw))
+            if set(item.identity for item in _host_inputs(sections)) != expected:
+                return "stale"
+            targets = []
+            for _, key_path, settings in sections:
+                if _FIELD in settings:
+                    targets.append((key_path, _FIELD, _FIELD))
+                raw_value = settings.get(NATIVE_SETTINGS_KEY, _UNSET)
+                if raw_value is _UNSET:
+                    continue
+                blob = _native_blob(raw_value)
+                if _FIELD not in blob:
+                    continue
+                if isinstance(raw_value, str):
+                    # A JSON string has no host-addressable nested key.
+                    return "cleanup_deferred"
+                targets.append((key_path, NATIVE_SETTINGS_KEY,
+                                f"{NATIVE_SETTINGS_KEY}.{_FIELD}"))
+            for key_path, key, relative in targets:
+                if host_config.is_managed() or managed_scope.is_key_managed(key_path + key):
+                    raise PermissionError("legacy topic settings are managed")
+                unset(relative)
+            after = host_config.read_user_config_raw(path)
+            if _host_inputs(_host_sections(native, path, after)):
+                return "cleanup_deferred"
+        return "removed"
 
     def read_for_removal(path):
         raw = host_config.read_user_config_raw(path)
@@ -260,8 +324,19 @@ def preserve_unmigrated_file_settings(path, payload):
     return preserve_unmigrated_settings(raw, payload)
 
 
+def _journal_deferred(handle, seen, item, effective, at, reason):
+    scope = item.scope(effective, at)
+    key = ("cleanup_deferred", item.input_path, _fingerprint(item.serialised),
+           _precedence(scope))
+    if key in seen:
+        return
+    _append(handle, **scope, outcome="cleanup_deferred", reason=reason)
+    seen.add(key)
+
+
 def _remove_settings(native, inputs, handle, *, clean_policy, at):
     deferred = False
+    _, _, seen = _read_journal(handle)
     for source in ("policy", "user_config", "native"):
         items = [item for item in inputs if item.source == source]
         if not items or (source == "policy" and not clean_policy):
@@ -270,13 +345,27 @@ def _remove_settings(native, inputs, handle, *, clean_policy, at):
         host_path = _host_path(native) if source == "native" else None
         lock = _host_settings_lock(host_path) if host_path is not None else None
         if lock is not None and not deferred:
-            return _remove_host_topics(native, host_path, items, lock=lock)
+            unset = _host_unsetter(native)
+            if unset is not None:
+                outcome = _remove_host_topics(native, host_path, items, lock=lock, unset=unset)
+                if outcome == "removed":
+                    return "removed"
+                if outcome == "stale":
+                    return "stale"
+            # No cross-process compare-and-remove: leave the retired value in
+            # place. Nothing reads the field any more, so it stays inert.
+            for item in items:
+                _journal_deferred(handle, seen, item, inputs[0], at,
+                                  "no_cross_process_remove")
+            deferred = True
+            continue
         # Keep higher-precedence values in place while lower copies remain.
         reason = "lower_precedence_cleanup_deferred" if lock is not None else "no_shared_settings_lock"
         for item in items:
             path, fingerprint = item.identity
             outcome = remove_if_unchanged(path, fingerprint, lock=None)
-            _append(handle, **item.scope(inputs[0], at), outcome=outcome, reason=reason)
+            _journal_deferred(handle, seen, item, inputs[0], at,
+                              reason if outcome == "cleanup_deferred" else outcome)
         deferred = True
     return "cleanup_deferred" if deferred else "removed"
 
@@ -330,19 +419,20 @@ def _open_journal(state_dir, *, write):
 def _read_journal(handle, *, repair_tail=False):
     completed = {}
     pending = {}
+    seen = set()
     count = 0
     if handle is None:
-        return completed, count
+        return completed, count, seen
     handle.seek(0)
     while True:
         offset = handle.tell()
         line = handle.readline()
         if not line:
-            return completed, count
+            return completed, count, seen
         if not line.endswith("\n"):
             if repair_tail:
                 handle.truncate(offset)
-            return completed, count
+            return completed, count, seen
         row = json.loads(line)
         if not isinstance(row, dict):
             raise ValueError("invalid legacy topics journal row")
@@ -351,6 +441,9 @@ def _read_journal(handle, *, repair_tail=False):
         run = tuple(row.get(key) for key in ("input_path", "input_fingerprint", "run_id"))
         scoped = all(isinstance(part, str) for part in run)
         precedence = _precedence(row)
+        if (row.get("outcome") in ("already_migrated", "cleanup_deferred")
+                and all(isinstance(run[index], str) for index in (0, 1))):
+            seen.add((row["outcome"], run[0], run[1], precedence))
         if row.get("outcome") == "pending" and scoped:
             value = row.get("input_value")
             if isinstance(value, str) and _fingerprint(value) == run[1]:
@@ -421,9 +514,9 @@ def _accounted(entries, recorded):
 
 def _migrate_inputs(store, inputs, handle, *, now):
     result = {"migration_id": MIGRATION_ID, "outcome": "already_migrated", "migrated": [], "skipped": []}
-    prior, count = _read_journal(handle, repair_tail=True)
+    prior, count, seen = _read_journal(handle, repair_tail=True)
     at = now if isinstance(now, str) else now.isoformat()
-    seen = set()
+    dispositioned = set()
     effective = inputs[0]
     for item in inputs:
         entries = item.entries()
@@ -432,8 +525,13 @@ def _migrate_inputs(store, inputs, handle, *, now):
         accounted = previous and _accounted(entries, previous.get("entries"))
         same_precedence = accounted and _precedence(previous) == _precedence(scope)
         if same_precedence:
-            _append(handle, **scope, run_id=previous["run_id"], outcome="already_migrated",
-                    entries=previous["entries"], migrated=count)
+            identity = (item.input_path, _fingerprint(item.serialised), _precedence(scope))
+            key = ("already_migrated", *identity)
+            deferred_key = ("cleanup_deferred", *identity)
+            if key not in seen and deferred_key not in seen:
+                _append(handle, **scope, run_id=previous["run_id"], outcome="already_migrated",
+                        entries=previous["entries"], migrated=count)
+                seen.add(key)
         else:
             run_id = uuid4().hex
             if accounted and (previous.get("effective_source") or (
@@ -449,7 +547,8 @@ def _migrate_inputs(store, inputs, handle, *, now):
             dispositions = []
             for entry in entries:
                 if item is effective:
-                    disposition, reason, goal = _pin_topic(store, entry["topic"], seen, now=now)
+                    disposition, reason, goal = _pin_topic(store, entry["topic"],
+                                                           dispositioned, now=now)
                 else:
                     disposition, reason, goal = "shadowed", "shadowed", None
                 accounted = {**entry, "disposition": disposition}

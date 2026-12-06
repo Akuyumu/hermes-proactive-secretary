@@ -8,9 +8,7 @@ import json
 import socket
 import stat
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -87,6 +85,31 @@ def _run_settings(store, *, native=None, path=None):
 def _pin_goals(store):
     return {row["goal"] for row in leases.lease_state(store)["leases"].values()
             if row["origin"] == "owner" and row["status"] == "active"}
+
+
+def _enable_host_unset(monkeypatch, ctx, host_config):
+    calls = []
+
+    def unset_config(self, key):
+        calls.append(key)
+        path = host_config.get_config_path()
+        raw = host_config.read_user_config_raw(path)
+        segments = key.split(".")
+        for _, _, settings in legacy_topics._host_sections(self, path, raw):
+            target = settings
+            for segment in segments[:-1]:
+                target = target.get(segment) if isinstance(target, dict) else None
+                if target is None:
+                    break
+            else:
+                if isinstance(target, dict) and segments[-1] in target:
+                    del target[segments[-1]]
+                    host_config.atomic_config_replace(path, raw)
+                    return
+        raise AssertionError(f"host unset could not remove {key}")
+
+    monkeypatch.setattr(type(ctx), "unset_config", unset_config, raising=False)
+    return calls
 
 
 def test_flat_list_is_migrated_once_as_pins(store):
@@ -257,7 +280,8 @@ def test_cap_counts_existing_pins_and_reports_overflow(store, monkeypatch):
 
 
 def test_one_word_label_is_pinned_and_survives_cleanup(store, plugin, monkeypatch, host_settings):
-    ctx, _, _ = host_settings
+    ctx, _, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     ctx.set_config("public_interests", ["astronomy"])
     ctx.set_config("timezone", "UTC")
 
@@ -288,6 +312,7 @@ def test_one_word_label_is_pinned_and_survives_cleanup(store, plugin, monkeypatc
 
 def test_invalid_label_is_preserved_in_the_journal_before_deletion(store, monkeypatch, host_settings):
     ctx, _, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     invalid = ["https://example.test/word", "local owner@example.test", "call +65 8123 4567",
                "archive 123456", "first\nsecond", "x" * 121, "!", 42]
     labels = ["planet 9", *invalid]
@@ -313,7 +338,8 @@ def test_invalid_label_is_preserved_in_the_journal_before_deletion(store, monkey
 @pytest.mark.parametrize("restart", [False, True])
 def test_changed_value_between_completion_and_cleanup_is_migrated_not_deleted(
         store, monkeypatch, restart, host_settings):
-    ctx, _, _ = host_settings
+    ctx, _, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     ctx.set_config("public_interests", [TOPIC])
     remove = legacy_topics._remove_settings
 
@@ -371,40 +397,76 @@ def test_file_edit_after_completion_gets_its_own_fingerprint(store, monkeypatch)
 
 
 def test_concurrent_save_between_read_and_cleanup_is_not_lost(store, monkeypatch, host_settings):
-    ctx, _, host_config = host_settings
+    ctx, _, _ = host_settings
     ctx.set_config("user_config", {"public_interests": [TOPIC], "timezone": "UTC"})
     saved = {"public_interests": [OTHER_TOPIC], "timezone": "Asia/Singapore"}
-    replace = host_config.atomic_config_replace
-    writer_started = Event()
-    writer = None
+    remove = legacy_topics._remove_settings
 
-    def save():
-        lock_was_free = host_config._CONFIG_LOCK.acquire(blocking=False)
-        if lock_was_free:
-            host_config._CONFIG_LOCK.release()
-        writer_started.set()
+    def save_before_cleanup(*args, **kwargs):
         ctx.set_config("user_config", saved)
-        return lock_was_free
+        return remove(*args, **kwargs)
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        def replace_with_concurrent_save(path, raw, **kwargs):
-            nonlocal writer
-            if writer is None:
-                writer = executor.submit(save)
-                assert writer_started.wait(timeout=5)
-                assert not writer.done()
-            return replace(path, raw, **kwargs)
-
-        monkeypatch.setattr(host_config, "atomic_config_replace", replace_with_concurrent_save)
-        _run_settings(store, native=ctx)
-        assert writer is not None
-        assert writer.result(timeout=5) is False
+    monkeypatch.setattr(legacy_topics, "_remove_settings", save_before_cleanup)
+    _run_settings(store, native=ctx)
 
     assert ctx.get_config("user_config") == saved
     assert _pin_goals(store) == {TOPIC}
     _run_settings(store, native=ctx)
-    assert ctx.get_config("user_config") == {"timezone": "Asia/Singapore"}
+    assert ctx.get_config("user_config") == saved
     assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+    deferred = [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
+    assert deferred and {row["reason"] for row in deferred} == {"no_cross_process_remove"}
+
+
+def test_unrelated_local_save_between_read_and_cleanup_is_not_lost(store, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [TOPIC], "timezone": "UTC"}))
+    saved = {"public_interests": [OTHER_TOPIC], "timezone": "Asia/Singapore"}
+    remove = legacy_topics._remove_settings
+
+    def save_before_cleanup(*args, **kwargs):
+        path.write_text(json.dumps(saved))
+        return remove(*args, **kwargs)
+
+    monkeypatch.setattr(legacy_topics, "_remove_settings", save_before_cleanup)
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == saved
+    assert _pin_goals(store) == {TOPIC}
+    _run_settings(store)
+    assert json.loads(path.read_text()) == saved
+    assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+    deferred = [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
+    assert {row["reason"] for row in deferred} == {"no_shared_settings_lock"}
+
+
+def test_deferral_rows_are_written_once_across_two_loads(store):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [TOPIC], "timezone": "UTC"}))
+
+    _run_settings(store)
+    deferred = [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
+    assert len(deferred) == 1
+    assert deferred[0]["reason"] == "no_shared_settings_lock"
+    before = _journal(store).read_bytes()
+
+    _run_settings(store)
+
+    assert _journal(store).read_bytes() == before
+    assert [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"] == deferred
+
+
+def test_host_locked_unset_is_used_and_read_back(store, monkeypatch, host_settings):
+    ctx, path, host_config = host_settings
+    ctx.set_config("public_interests", [TOPIC])
+    calls = _enable_host_unset(monkeypatch, ctx, host_config)
+
+    _run_settings(store, native=ctx)
+
+    assert calls == ["public_interests"]
+    assert ctx.get_config("public_interests", "missing") == "missing"
+    assert "public_interests" not in path.read_text()
+    assert not [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
 
 
 def test_cleanup_defers_when_no_shared_lock_exists(store):
@@ -510,23 +572,26 @@ def test_repeated_runs_remain_idempotent_under_the_new_completion_key(store):
     native = {"public_interests": [TOPIC]}
     _run_settings(store, native=native)
     _run_settings(store)
+    stable = _journal(store).read_bytes()
     leases.demote_pin(store, goal=OTHER_TOPIC, reference="owner:dismiss")
     before = (store.root / leases.LEASE_FILE).read_bytes()
 
     for _ in range(3):
         _run_settings(store)
 
+    assert _journal(store).read_bytes() == stable
     assert (store.root / leases.LEASE_FILE).read_bytes() == before
     rows = [row for row in _rows(store) if row["input_source"] == row["effective_source"] == "policy"]
     assert [row["outcome"] for row in rows if row["outcome"] != "cleanup_deferred"] == [
-        "precedence_changed", "pending", "completed", *["already_migrated"] * 3,
+        "precedence_changed", "pending", "completed",
     ]
     assert len({row["run_id"] for row in rows if "run_id" in row}) == 1
     assert legacy_topics.migrated_count(store.root) == 2
 
 
 def test_crash_after_pinning_before_cleanup_is_recoverable(store, monkeypatch, host_settings):
-    ctx, _, _ = host_settings
+    ctx, _, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     ctx.set_config("public_interests", [TOPIC, OTHER_TOPIC])
     append = legacy_topics._append
 
@@ -590,6 +655,7 @@ def test_precedence_prefers_native_settings_over_policy(store, native):
 
 def test_field_is_deleted_only_after_every_entry_is_accounted(store, monkeypatch, host_settings):
     ctx, _, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     labels = [TOPIC, OTHER_TOPIC]
     ctx.set_config("public_interests", labels)
     append = legacy_topics._append
@@ -703,8 +769,9 @@ def test_explicitly_cleared_setting_skips_migration_and_preserves_older_values(p
     assert not paths.state_dir().exists()
 
 
-def test_real_host_settings_delete_only_the_retired_values(store, host_settings):
+def test_real_host_settings_delete_only_the_retired_values(store, monkeypatch, host_settings):
     ctx, path, host_config = host_settings
+    _enable_host_unset(monkeypatch, ctx, host_config)
     path.write_text(
         "plugins:\n  entries:\n"
         f"    {ctx.plugin_id}:\n"
