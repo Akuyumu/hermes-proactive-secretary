@@ -142,7 +142,8 @@ def _turn_ref(session_id: str, text: str, at: float) -> str:
 
 def remember_human_turn(ctx: Any, *, session_id: Any, user_message: Any,
                         platform: Any = "", chat_type: Any = "",
-                        at: float | None = None, turn_id: str = "") -> dict[str, Any] | None:
+                        at: float | None = None, turn_id: str = "",
+                        previous_at: float | None = None) -> dict[str, Any] | None:
     """Store the actual eligible human turn for later exact-quote capture."""
     text = _clean(user_message)
     sid = _clean(session_id, 200)
@@ -159,8 +160,19 @@ def remember_human_turn(ctx: Any, *, session_id: Any, user_message: Any,
     }
     if turn_id:
         record["turn_id"] = turn_id
+    if isinstance(user_message, list) and any(
+            isinstance(item, Mapping) and item.get("type") != "text" for item in user_message):
+        record["has_attachment"] = True
     previous = _get(ctx, TURN_KEY)
     rows = list(previous) if isinstance(previous, list) else []
+    for row in reversed(rows):
+        if isinstance(row, Mapping) and row.get("session_id") == sid:
+            prior = row.get("previous_at" if turn_id and row.get("turn_id") == turn_id else "at")
+            if isinstance(prior, (int, float)) and (previous_at is None or prior > previous_at):
+                previous_at = prior
+            break
+    if previous_at is not None:
+        record["previous_at"] = previous_at
     cutoff = stamp - TURN_TTL_SECONDS
     rows = [row for row in rows if isinstance(row, Mapping)
             and float(row.get("at") or 0) >= cutoff
@@ -633,7 +645,8 @@ def _eligible_human_turn(platform: Any, user_message: Any, *, chat_type: str = "
 
 def responsibility_context(ctx: Any, *, platform: Any, user_message: Any,
                            session_id: Any = "", chat_type: str = "",
-                           is_shared: bool = False, turn_id: str = "") -> str | None:
+                           is_shared: bool = False, turn_id: str = "",
+                           previous_at: float | None = None) -> str | None:
     """Store the human turn and offer exact capture instructions when relevant."""
     if not _eligible_human_turn(platform, user_message, chat_type=chat_type,
                                 is_shared=is_shared):
@@ -642,7 +655,8 @@ def responsibility_context(ctx: Any, *, platform: Any, user_message: Any,
     if not sid:
         return None
     turn = remember_human_turn(ctx, session_id=sid, user_message=user_message,
-                               platform=platform, chat_type=chat_type, turn_id=turn_id)
+                               platform=platform, chat_type=chat_type, turn_id=turn_id,
+                               previous_at=previous_at)
     if turn is None:
         return None
     pending_lines = ""

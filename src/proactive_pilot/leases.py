@@ -666,7 +666,7 @@ def demote_pin(store, *, goal, reference, now=None) -> dict:
         return record
 
 
-def dismiss_interest(store, *, goal, reference, replacement=None, now=None) -> list[dict]:
+def dismiss_interest(store, *, goal, reference, replacement=None, now=None, revision=None) -> list[dict]:
     """Demote the named pin or lapse the inferred leases for an unpinned goal."""
     now = _now(store, now)
     goal = public_lease_text(goal)
@@ -676,6 +676,7 @@ def dismiss_interest(store, *, goal, reference, replacement=None, now=None) -> l
         if replacement.casefold() == goal.casefold():
             raise LeaseError("replacement must name a different goal")
     with _writer(store) as (directory, data):
+        _check_revision(data, revision)
         matches = _matching_leases(data, goal)
         if not matches:
             raise LeaseNotFound("no matching lease")
@@ -693,6 +694,10 @@ def dismiss_interest(store, *, goal, reference, replacement=None, now=None) -> l
             record = _pin_goal(data, goal=replacement, reference=reference, now=now)
             if record is not None:
                 changed.append(record)
+            replacement_pin = data["leases"].get(_identity(replacement, _OWNER_SOURCE))
+            if (not replacement_pin or replacement_pin["origin"] != "owner"
+                    or not _active(replacement_pin, now)):
+                raise LeaseError("replacement could not be pinned")
         _commit(directory, data, changed)
         return changed
 
@@ -740,7 +745,10 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
                 changed.append(record)
             pin_id = _identity(goal, _OWNER_SOURCE)
             replacement_pin = data["leases"].get(pin_id)
-            if replacement_pin and _active(replacement_pin, now):
+            if replacement is not None:
+                if (not replacement_pin or replacement_pin["origin"] != "owner"
+                        or not _active(replacement_pin, now)):
+                    return []
                 for record in superseded:
                     record["superseded_by"] = pin_id
         _commit(directory, data, changed)

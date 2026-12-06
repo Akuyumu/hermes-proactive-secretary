@@ -478,6 +478,7 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
     from proactive_pilot.leases import public_lease_text, record_owner_interest
     from proactive_pilot.state import StateStore
     from proactive_pilot.watchstore import validate_public_topic
+    from .secretary_interest_tool import is_deictic_interest
 
     store = StateStore(paths.state_dir(), Clock())
     now = store.clock.now()
@@ -485,7 +486,7 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
 
     def public_goal(phrase: str) -> str:
         goal = public_lease_text(phrase.strip(" \"'“”‘’"), private_context=private_context)
-        if re.search(r"[.!?;](?:\s|$)", goal):
+        if is_deictic_interest(goal) or re.search(r"[.!?;](?:\s|$)", goal):
             raise ValueError("expected one public topic")
         return validate_public_topic(goal)
 
@@ -501,13 +502,27 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
         try:
             replacement = public_goal(correction["new"])
         except ValueError:
-            pass
-        if replacement and replacement.casefold() == goal.casefold():
+            return
+        if replacement.casefold() == goal.casefold():
             return
     turn_key = turn_id or f"{now.isoformat()}|{text}"
     reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
     record_owner_interest(store, goal=goal, reference=reference, now=now,
                           withdraw=bool(correction or withdrawal), replacement=replacement)
+
+
+def _previous_human_turn_at(history: Any) -> float | None:
+    # Hermes stages the current input as the final user row before this hook.
+    if not isinstance(history, list) or not history:
+        return None
+    current = history[-1]
+    if not isinstance(current, Mapping) or current.get("role") != "user":
+        return None
+    for row in reversed(history[:-1]):
+        if isinstance(row, Mapping) and row.get("role") == "user" and not row.get("display_kind"):
+            stamp = row.get("timestamp")
+            return float(stamp) if type(stamp) in (float, int) else None
+    return None
 
 
 def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
@@ -536,7 +551,8 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
             responsibility = responsibility_context(
                 ctx, platform=platform, user_message=user_message,
                 session_id=session_id, chat_type=chat_type, is_shared=is_shared,
-                turn_id=str(kwargs.get("turn_id") or "") if not kwargs.get("parent_session_id") else "")
+                turn_id=str(kwargs.get("turn_id") or "") if not kwargs.get("parent_session_id") else "",
+                previous_at=_previous_human_turn_at(kwargs.get("conversation_history")))
         except Exception:  # noqa: BLE001 - a capture hint never breaks a turn
             responsibility = None
         pending = pending_context(ctx, service, platform=platform, user_message=user_message,

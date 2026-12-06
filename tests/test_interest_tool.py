@@ -44,8 +44,8 @@ def foreground(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "approval.context", SimpleNamespace(_approval_turn_id=host_turn))
     handler = tool.tool_handler(ctx)
 
-    def call(text, *, action="dismiss", interest=GOAL, turn_id="turn-1", **params):
-        hook(platform="cli", user_message=text, session_id=SESSION, turn_id=turn_id)
+    def call(text, *, action="dismiss", interest=GOAL, turn_id="turn-1", platform="cli", **params):
+        hook(platform=platform, user_message=text, session_id=SESSION, turn_id=turn_id)
         token = host_turn.set(turn_id)
         try:
             return json.loads(handler({"action": action, "interest": interest, **params},
@@ -56,8 +56,8 @@ def foreground(tmp_path, monkeypatch):
     return store, ctx, call
 
 
-def _pin(store):
-    return leases.record_owner_interest(store, goal=GOAL, reference="conversation:first")[0]
+def _pin(store, goal=GOAL):
+    return leases.record_owner_interest(store, goal=goal, reference="conversation:first")[0]
 
 
 @pytest.mark.parametrize("request_text", ["Can you look out for gummy bears again?",
@@ -66,6 +66,10 @@ def test_reasking_pins_the_interest_again(foreground, request_text):
     store, ctx, call = foreground
     pin = _pin(store)
     result = call("I don’t wanna see this.")
+    assert result["error"] == "deictic_unresolved"
+    assert leases.lease_state(store)["leases"][pin["id"]] == pin
+
+    result = call("I don’t wanna see gummy bears.", turn_id="named-dismissal")
     assert result["status"] == "dismissed"
     assert result["lease_ids"] == [pin["id"]]
     demoted = leases.lease_state(store)["leases"][pin["id"]]
@@ -95,7 +99,7 @@ def test_thanks_and_silence_do_not_demote(foreground):
         assert not call(reply, turn_id=str(turn_id))["ok"]
     assert leases.lease_state(store)["leases"][pin["id"]] == pin
 
-    assert call("Please stop showing me this.", turn_id="dismiss")["ok"]
+    assert call("Please stop showing me gummy bears.", turn_id="dismiss")["ok"]
     before = leases.lease_state(store)
     assert call("", turn_id="silent-after-dismissal")["error"] == "no_owner_message"
     assert leases.lease_state(store) == before
@@ -114,7 +118,7 @@ def test_dismissal_of_unknown_interest_does_not_create_one(foreground):
     store, _, call = foreground
     _pin(store)
     before = leases.lease_state(store)
-    assert call("I don't want to see this.", interest="sour candy")["error"] == "interest_not_found"
+    assert call("I don't want to see sour candy.", interest="sour candy")["error"] == "interest_not_found"
     assert call("Watch sour candy again?", action="keep", interest="sour candy",
                 turn_id="unknown-keep")["error"] == "interest_not_found"
     assert call("Don't show me this.", interest="  ", turn_id="empty-interest")["error"] == "invalid_interest"
@@ -129,7 +133,7 @@ def test_dismissal_lapses_an_inferred_interest_and_accepts_a_named_replacement(f
         evidence={"ref": "published:1", "at": store.clock.now()},
         authority={"class": "publisher", "reference": "candy-feed"}, horizon_days=7,
     )
-    text = "I don't want to see this, look out for sour candy instead."
+    text = "I don't want to see gummy bears, look out for sour candy instead."
     assert call(text, replacement="jelly beans")["error"] == "replacement_not_named"
     assert leases.lease_state(store)["leases"][lease["id"]] == lease
     assert call(text, replacement="sour candy", turn_id="replacement")["ok"]
@@ -159,4 +163,4 @@ def test_tool_schema_and_description_state_the_dismissal_rule():
     assert parameters["required"] == ["action", "interest"]
     assert parameters["properties"]["action"]["enum"] == ["keep", "dismiss"]
     assert parameters["properties"]["interest"]["maxLength"] == 120
-    assert set(parameters["properties"]) == {"action", "interest", "replacement"}
+    assert set(parameters["properties"]) == {"action", "interest", "replacement", "notice_reference"}
