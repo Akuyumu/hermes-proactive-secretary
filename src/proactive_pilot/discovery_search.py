@@ -9,10 +9,12 @@ import re
 import stat
 from collections import deque
 from datetime import datetime
+from urllib.parse import unquote_plus, urlsplit
 from uuid import uuid4
 
 from .discovery import DiscoveryRejected, adoption_url, vet_discovered_url
 from .policy import load_policy
+from .publicfeeds import canonical_host
 from .searchbridge import (
     STATUS_EMPTY,
     STATUS_INVALID,
@@ -82,20 +84,46 @@ def _journal_opener(path: str, flags: int) -> int:
     return fd
 
 
-def receipt_urls(urls) -> list[str]:
+def canonical_url(u: str) -> str:
+    """Normalize URL variants for provenance exclusions."""
+    if not isinstance(u, str) or any(char.isspace() for char in u):
+        raise ValueError("expected a web URL")
+    parsed = urlsplit(u)
+    host = canonical_host(parsed.hostname).removeprefix("www.")
+    default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+    if not host or default_port is None or parsed.username is not None:
+        raise ValueError("expected a web URL")
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    scheme = "https"
+    if port is not None and port != default_port:
+        host = f"{host}:{port}"
+        scheme = parsed.scheme
+    query = []
+    for param in parsed.query.split("&"):
+        key = unquote_plus(param.partition("=")[0]).lower()
+        if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
+            query.append(param)
+    return parsed._replace(scheme=scheme, netloc=host, path=parsed.path.rstrip("/"),
+                           query="&".join(query), fragment="").geturl()
+
+
+def receipt_urls(urls, *, for_exclusion: bool = False) -> list[str]:
     """Bind a read to its public URLs without saving the result payload."""
+    normalize = canonical_url if for_exclusion else adoption_url
     refs = set()
     for url in urls:
         try:
-            canonical = adoption_url(url)
-        except DiscoveryRejected:
+            normalized = normalize(url)
+        except ValueError:
             continue
-        refs.add(hashlib.sha256(canonical.encode()).hexdigest())
+        refs.add(hashlib.sha256(normalized.encode()).hexdigest())
     return sorted(refs)
 
 
 def journaled_read(store, receipt: str) -> tuple[dict[str, str], set[str]]:
-    """Return recorded discovery provenance and separately recorded fetch-target digests."""
+    """Return recorded discovery provenance and URL exclusion digests."""
     route = None
     try:
         with open(store.root / JOURNAL_NAME, "rb", opener=_journal_opener) as journal:
@@ -110,14 +138,17 @@ def journaled_read(store, receipt: str) -> tuple[dict[str, str], set[str]]:
                     route = row.get("route")
                 if row.get("outcome") != "completed":
                     continue
+                route = row.get("route", route)
                 refs = row.get("url_refs", {})
+                excluded = set(row.get("excluded_url_refs", row.get("fetch_target_refs", [])))
                 if isinstance(refs, dict):
-                    return refs, set(row.get("fetch_target_refs", []))
-                # Older search receipts have a known route. Older extract
-                # receipts mixed fetch targets and discovered links in one list.
-                if row.get("route", route) in ("web_search", "native_web_search", "provided_bridge"):
+                    if route in ("web_search", "web_extract") and "excluded_url_refs" not in row:
+                        # Earlier hook receipts lack the information to rule out echoes.
+                        return {}, excluded | refs.keys()
+                    return refs, excluded
+                if route in ("native_web_search", "provided_bridge"):
                     return dict.fromkeys(refs, SEARCH_RESULT), set()
-                return {}, set(refs)
+                return {}, excluded | set(refs)
     except FileNotFoundError:
         pass
     return {}, set()
@@ -150,17 +181,18 @@ def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
 
 
 def record_public_read(store, *, route: str, urls, provenance: str, fetch_targets=()) -> str | None:
-    targets = set(receipt_urls(fetch_targets))
-    refs = {ref: provenance for ref in receipt_urls(urls) if ref not in targets}
+    targets = set(receipt_urls(fetch_targets, for_exclusion=True))
+    refs = {}
+    for url in urls:
+        if not targets.intersection(receipt_urls([url], for_exclusion=True)):
+            refs.update(dict.fromkeys(receipt_urls([url]), provenance))
     if not refs and not targets:
         return None
     receipt = uuid4().hex
     row = {
         "receipt": receipt, "outcome": "completed", "route": route, "url_refs": refs,
-        "at": store.clock.now().isoformat(),
+        "excluded_url_refs": sorted(targets), "at": store.clock.now().isoformat(),
     }
-    if targets:
-        row["fetch_target_refs"] = sorted(targets)
     _append_journal(store.root / JOURNAL_NAME, row)
     return receipt
 

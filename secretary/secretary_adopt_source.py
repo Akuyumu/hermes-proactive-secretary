@@ -68,8 +68,11 @@ def _discovery_active(store, ctx):
     return loaded.config["adaptive"]["mode"] == "active"
 
 
-def _refused(code):
-    return {"ok": False, "status": code, "error_class": code}
+def _refused(code, *, message=None):
+    result = {"ok": False, "status": code, "error_class": code}
+    if message:
+        result["message"] = message
+    return result
 
 
 def _private_context(store, ctx, session_id, now):
@@ -101,24 +104,25 @@ def _dispatch(args, ctx, *, session_id):
     now = store.clock.now()
     records = leases.lease_state(store, now=now)["leases"].values()
     receipt = args["evidence_receipt"]
-    refs, fetch_targets = journaled_read(store, receipt)
-    if not refs and not fetch_targets:
-        links = publicfeeds.leased_read_links(store, records, {receipt}).get(receipt, [])
-        if links:
-            leased = set(receipt_urls(row["source"]["url"] for row in records))
-            refs = {ref: LEASED_READ if ref in leased else FOUND_IN_CONTENT
-                    for ref in receipt_urls(links)}
-    if not refs and not fetch_targets:
+    refs, excluded = journaled_read(store, receipt)
+    cached_reads = [] if refs or excluded else list(publicfeeds.iter_leased_reads(store, records, {receipt}))
+    if not refs and not excluded and not cached_reads:
         return _refused("evidence_unknown")
     try:
         url = discovery.adoption_url(args["url"])
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
     ref = hashlib.sha256(url.encode()).hexdigest()
-    if ref in fetch_targets or (ref in refs and refs[ref] not in _ELIGIBLE_PROVENANCE):
-        return {**_refused("provenance_not_eligible"),
-                "message": "A link someone sent must be named by the owner before it can be watched."}
-    if ref not in refs:
+    read_sources = {source for _, source, urls in cached_reads if ref in receipt_urls(urls)}
+    provenance = LEASED_READ if read_sources else refs.get(ref)
+    if (ref in excluded or excluded.intersection(receipt_urls([url], for_exclusion=True))
+            or (provenance is not None and provenance not in _ELIGIBLE_PROVENANCE)):
+        return _refused("provenance_not_eligible", message=(
+            "This URL was not independently found. "
+            "A link someone sent must be named by the owner before it can be watched."))
+    if provenance == LEASED_READ and not leases.active_read_source(records, read_sources, now=now):
+        return _refused("provenance_not_eligible", message="The source is no longer watched.")
+    if provenance is None:
         return _refused("evidence_unknown")
 
     private = _private_context(store, ctx, session_id, now)
@@ -155,6 +159,7 @@ def _dispatch(args, ctx, *, session_id):
             source=prior["source"] if prior else {"kind": kind, "url": url},
             authority=leases.ADOPTION_AUTHORITY, evidence=evidence, horizon_days=14,
             judgement=public["reason"], adoption_run=run, renewal_run=run if prior else None,
+            adoption_read_sources=read_sources,
         )
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
@@ -162,6 +167,8 @@ def _dispatch(args, ctx, *, session_id):
         status = str(exc)
         if status == "already_watched":
             return {"ok": True, "status": status, "url": url, "lease_id": exc.lease_id}
+        if status == "source_no_longer_watched":
+            return _refused("provenance_not_eligible", message="The source is no longer watched.")
         return _refused(status)
     except leases.OwnerCorrection:
         return _refused("owner_correction")
@@ -199,11 +206,13 @@ def _extract_links(body, requested):
     for row in body["results"][:50]:
         if row.get("error") or row.get("blocked_by_policy") or not row.get("content"):
             continue
+        target = row["url"]
+        if isinstance(target, str):
+            targets.append(target.strip())
         try:
-            base = discovery.adoption_url(row["url"])
+            base = discovery.adoption_url(target)
         except discovery.DiscoveryRejected:
             continue
-        targets.append(base)
         content = row["content"]
         links = [html.unescape(angle or bare) for angle, bare in _MARKDOWN_LINK_RE.findall(content)]
         anchors = _ExtractAnchors()
@@ -223,11 +232,15 @@ def _public_read_result(ctx, *, tool_name, result, status, args=None, **_kwargs)
         if refusal is not None:
             return None
         body = json.loads(result) if isinstance(result, str) else result
-        targets = ()
         if tool_name == "web_search":
             if body.get("success") is not True:
                 return None
-            urls = [row.get("url") for row in body["data"]["web"][:50]]
+            rows = body.get("data", {}).get("web", body.get("results", []))
+            if not isinstance(rows, list):
+                return None
+            urls = [row.get("url") for row in rows[:50] if isinstance(row, dict)]
+            query = args.get("query") if isinstance(args, dict) else None
+            targets = (body.get("url"), query.strip() if isinstance(query, str) else None)
             provenance = SEARCH_RESULT
         else:
             if not isinstance(args, dict) or not isinstance(args.get("urls"), list):

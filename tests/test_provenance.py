@@ -10,9 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from test_adopt_source import GOAL, REASON, URL, env, search_hit
-from proactive_pilot import discovery_search as search, leases
+from test_adopt_source import GOAL, REASON, URL, _grant, env, search_hit
+from proactive_pilot import discovery_search as search, leases, publicfeeds
 from proactive_pilot.contextsnapshot import CONTEXT_FILE, update_context_entry
+from proactive_pilot.planner_observations import PlannerObservationJournal
 from proactive_pilot.searchbridge import FakeSearchBridge
 
 
@@ -27,6 +28,52 @@ def test_extract_argument_is_not_certifiable(env):
     assert search.journaled_read(env.store, receipt) == ({}, set(search.receipt_urls([URL])))
     assert env.adopt(receipt)["status"] == "provenance_not_eligible"
     assert env.calls == []
+
+
+def _assert_ineligible(result, reason):
+    assert result["ok"] is False
+    assert result["status"] == result["error_class"] == "provenance_not_eligible"
+    assert reason in result["message"].lower()
+
+
+@pytest.mark.parametrize("tracking", ["utm_source=portal", "utm=portal", "ref=portal"])
+def test_echo_with_tracking_params_is_not_eligible(env, tracking):
+    page = "https://wind.example/reports"
+    receipt = _extract_receipt(env, [f"{URL}?{tracking}", page], [
+        {"url": page, "content": f"[Wind forecast]({URL})"},
+    ])
+    assert search.journaled_read(env.store, receipt)[0] == {}
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
+@pytest.mark.parametrize("target", [URL + "/", URL.replace("https:", "http:"),
+                                    "http://www.wind.example:80/forecast.xml/#today"])
+def test_echo_with_trailing_slash_or_scheme_change_is_not_eligible(env, target):
+    receipt = _extract_receipt(env, [target], [{
+        "url": target, "content": f'<a href="{URL}">Wind forecast</a>',
+    }])
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
+def test_returned_page_cannot_certify_a_variant_of_its_own_url(env):
+    receipt = _extract_receipt(env, ["https://wind.example/redirect"], [{
+        "url": f"{URL}/?utm_source=redirect", "content": f"[Wind forecast]({URL})",
+    }])
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
+@pytest.mark.parametrize("variant", [
+    "HTTPS://WWW.WIND.example:443/forecast.xml/?utm_source=portal&FBCLID=1&gclid=2&ref=3&format=atom#top",
+    "HTTP://wind.example:80/forecast.xml/?format=atom",
+    "https://wind.example/forecast.xml?format=atom&utm_MEDIUM=email",
+])
+def test_canonical_url_normalises_the_documented_variants(variant):
+    assert search.canonical_url(variant) == f"{URL}?format=atom"
+    assert search.canonical_url("HTTPS://Wind.example:8443/Forecast?format=atom&part=1&part=2") == (
+        "https://wind.example:8443/Forecast?format=atom&part=1&part=2")
 
 
 def test_link_found_inside_fetched_content_is_adoptable(env):
@@ -53,6 +100,100 @@ def test_search_result_url_is_adoptable(env):
         dict.fromkeys(search.receipt_urls([URL]), "search_result"), set())
     assert env.adopt(receipt)["status"] == "adopted"
     assert [url for url, _ in env.calls] == [URL]
+
+
+@pytest.mark.parametrize("shape", ["provider_results", "native_results", "top_level_only", "query_arg"])
+def test_search_receipt_never_certifies_its_own_query_url(env, shape):
+    reported = "http://www.wind.example/forecast.xml/?gclid=123#top"
+    other = "https://wind.example/tides.xml"
+    rows = [{"url": URL}, {"url": other}]
+    body = {"success": True, "url": reported}
+    query = GOAL
+    if shape == "provider_results":
+        body["results"] = rows
+    elif shape == "native_results":
+        body["data"] = {"web": rows}
+    elif shape == "query_arg":
+        del body["url"]
+        body["data"] = {"web": rows}
+        query = reported
+
+    transformed = env.hooks["transform_tool_result"](
+        tool_name="web_search", args={"query": query}, status="ok", result=body)
+    receipt = json.loads(transformed)["evidence_receipt"]
+    refs, excluded = search.journaled_read(env.store, receipt)
+    assert excluded == set(search.receipt_urls([URL]))
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+    if shape == "top_level_only":
+        assert refs == {}
+    else:
+        assert refs == dict.fromkeys(search.receipt_urls([other]), search.SEARCH_RESULT)
+        assert env.adopt(receipt, other)["status"] == "adopted"
+
+
+def _cached_read(env):
+    parent = "https://wind.example/parent.xml"
+    lease = _grant(env.store, parent)
+    policy = {"generic_websites_opt_in": True, "discovery_topics_cap": 0,
+              "feed_seed_sources": [{"kind": "rss", "url": parent}]}
+    result, = publicfeeds.collect_public_feeds(policy, env.store.clock, store=env.store, fetcher=env.fetch)
+    env.calls.clear()
+    return lease, result
+
+
+def test_lapsed_lease_read_is_not_adoption_authority(env):
+    lease, result = _cached_read(env)
+    receipt = result.items[0]["ref"]
+    env.store.clock._now += timedelta(days=7)
+    parent = lease["source"]["url"]
+
+    _assert_ineligible(env.adopt(receipt), "source is no longer watched")
+    _assert_ineligible(env.adopt(receipt, parent), "source is no longer watched")
+    assert env.calls == []
+    assert set(leases.lease_state(env.store)["leases"]) == {lease["id"]}
+
+    PlannerObservationJournal(env.store, "owner-local").record([
+        {"kind": "feed", "source": result.name, "ref": receipt, "version": "forecast"},
+    ])
+    notices = importlib.import_module(f"{env.tool.__package__}.secretary_portal_notices")
+    observation, = notices._observations_receipt()["observations"]
+    assert observation["public_read"] == {"urls": [parent, URL], "evidence_receipt": receipt}
+
+
+@pytest.mark.parametrize("owner_action", ["withdraw", "dismiss"])
+def test_withdrawn_lease_read_is_not_adoption_authority(env, owner_action):
+    lease, result = _cached_read(env)
+    if owner_action == "withdraw":
+        leases.record_owner_interest(env.store, goal=GOAL, reference="owner-withdrawal", withdraw=True)
+    else:
+        leases.dismiss_interest(env.store, goal=GOAL, reference="owner-dismissal")
+
+    _assert_ineligible(env.adopt(result.items[0]["ref"]), "source is no longer watched")
+    assert env.calls == []
+    assert set(leases.lease_state(env.store)["leases"]) == {lease["id"]}
+
+
+def test_active_lease_read_is_still_eligible(env):
+    lease, result = _cached_read(env)
+    receipt = result.items[0]["ref"]
+    assert env.adopt(receipt, lease["source"]["url"])["status"] == "already_watched"
+    assert env.adopt(receipt)["status"] == "adopted"
+    assert [url for url, _ in env.calls] == [URL]
+
+
+def test_lease_that_expires_during_probe_cannot_authorize_adoption(env, monkeypatch):
+    lease, result = _cached_read(env)
+    probe = publicfeeds.probe_public_source
+
+    def probe_then_expire(*args, **kwargs):
+        probed = probe(*args, **kwargs)
+        env.store.clock._now += timedelta(days=7)
+        return probed
+
+    monkeypatch.setattr(publicfeeds, "probe_public_source", probe_then_expire)
+    _assert_ineligible(env.adopt(result.items[0]["ref"]), "source is no longer watched")
+    assert set(leases.lease_state(env.store)["leases"]) == {lease["id"]}
 
 
 def test_privately_shared_url_cannot_be_adopted_via_extract(env):
@@ -82,6 +223,16 @@ def test_legacy_extract_receipts_are_ineligible_and_legacy_search_receipts_still
     assert env.adopt("old-extract")["status"] == "provenance_not_eligible"
     assert env.calls == []
     assert env.adopt("old-search")["status"] == "adopted"
+
+
+@pytest.mark.parametrize("route", ["web_search", "web_extract"])
+def test_older_hook_receipts_without_exclusions_are_ineligible(env, route):
+    search._append_journal(env.store.root / search.JOURNAL_NAME, {
+        "receipt": "old-hook", "outcome": "completed", "route": route,
+        "url_refs": dict.fromkeys(search.receipt_urls([URL]), search.SEARCH_RESULT),
+    })
+    _assert_ineligible(env.adopt("old-hook"), "not independently found")
+    assert env.calls == []
 
 
 @pytest.mark.parametrize("missing", ["host_getter", "execution_id", "owned_job"])

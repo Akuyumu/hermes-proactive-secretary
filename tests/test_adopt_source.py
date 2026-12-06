@@ -260,7 +260,9 @@ def test_recorded_read_from_an_existing_lease_can_supply_a_url(env):
     assert env.adopt(receipt)["status"] == "adopted"
     assert [url for url, _ in env.calls] == [parent, URL]
     env.store.clock._now += timedelta(days=7)
-    assert env.adopt(receipt, parent)["status"] == "revived"
+    assert env.adopt(receipt, parent)["status"] == "provenance_not_eligible"
+    assert [url for url, _ in env.calls] == [parent, URL]
+    assert env.adopt(search_hit(env.store, parent), parent)["status"] == "revived"
     assert [url for url, _ in env.calls] == [parent, URL, parent]
 
 

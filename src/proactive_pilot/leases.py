@@ -309,6 +309,12 @@ def _active(record, now):
         record["origin"] == "owner" or _timestamp(record["deadline"]) > now)
 
 
+def active_read_source(records, urls, *, now) -> bool:
+    """Check whether a source that supplied a cached read can authorize adoption."""
+    return any(row["source"]["url"] in urls and _active(row, now)
+               and not row.get("dismissed_by") and not row.get("demoted_by") for row in records)
+
+
 def _inferred_cap_reached(records, now):
     return sum(row["origin"] == "inferred" and _active(row, now)
                for row in records) >= MAX_ACTIVE_INFERRED
@@ -428,7 +434,7 @@ def _record(data, record):
 
 def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_days, now=None,
                  revision=None, judgement="source observation", private_context=None,
-                 adoption_run=None, renewal_run=None) -> dict:
+                 adoption_run=None, renewal_run=None, adoption_read_sources=()) -> dict:
     """Mutate one lease. Pass the document revision from lease_state for CAS.
 
     A renewal of an expired lease is an explicit revive. The host execution
@@ -444,6 +450,10 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
             adoption_run = _token(adoption_run)
             if action not in {"grant", "revive"} or not source["url"] or authority != ADOPTION_AUTHORITY:
                 raise LeaseError("adoption requires a public discovery grant or revival")
+            if adoption_read_sources and not active_read_source(
+                data["leases"].values(), adoption_read_sources, now=now,
+            ):
+                raise AdoptionRefused("source_no_longer_watched")
             lapsed = check_adoption(data["leases"].values(), url=canonical_source_url(source["url"]),
                                     run=adoption_run, now=now)
             if (action == "grant" and lapsed is not None

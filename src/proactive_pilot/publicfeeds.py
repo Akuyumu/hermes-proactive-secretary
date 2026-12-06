@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .collectors import SourceResult, _parse_time, safe_source_error
 
@@ -2136,14 +2136,22 @@ def save_registry(store: Any | None, registry: dict[str, Any]) -> None:
 
 
 def leased_read_links(store, records, receipts: set[str]) -> dict[str, list[str]]:
-    """Find URLs attached to cached reads of previously leased public routes."""
+    """Find cached evidence for portal observations from current and past leases."""
+    links = {}
+    for receipt, _, found in iter_leased_reads(store, records, receipts):
+        urls = links.setdefault(receipt, [])
+        urls.extend(url for url in found if url not in urls)
+    return links
+
+
+def iter_leased_reads(store, records, receipts: set[str]) -> Iterator[tuple[str, str, list[str]]]:
+    """Yield matching cached reads with their source URL for lease checks."""
     from .adaptive import load_adaptive_registry
     from .discovery import adoption_url
 
     leased = {record["source"]["url"] for record in records if record["source"]["url"]}
-    links = {}
     if not leased or not receipts:
-        return links
+        return
     for registry in (load_registry(store), load_adaptive_registry(store)):
         for row in registry["sources"].values():
             if (row.get("url") not in leased or not row.get("cache_at")
@@ -2153,7 +2161,7 @@ def leased_read_links(store, records, receipts: set[str]) -> dict[str, list[str]
                 receipt = item.get("ref")
                 if receipt not in receipts:
                     continue
-                urls = links.setdefault(receipt, [])
+                urls = []
                 for link in (row["url"], sanitize_evidence_link(item.get("link"))):
                     try:
                         url = adoption_url(urllib.parse.urljoin(row["url"], link))
@@ -2161,7 +2169,8 @@ def leased_read_links(store, records, receipts: set[str]) -> dict[str, list[str]
                         continue
                     if url not in urls:
                         urls.append(url)
-    return links
+                if urls:
+                    yield receipt, row["url"], urls
 
 
 def _source_id(kind: str, url: str) -> str:
