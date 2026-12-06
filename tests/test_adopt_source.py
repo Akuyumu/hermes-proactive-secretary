@@ -49,6 +49,12 @@ def env(tmp_path, monkeypatch):
     tool = importlib.import_module(f"{package}.secretary.secretary_adopt_source")
     monkeypatch.setattr(tool.paths, "state_dir", lambda: store.root)
     monkeypatch.setattr(tool, "Clock", lambda: store.clock)
+    cron = importlib.import_module(f"{package}.cron")
+    ownership = store.root.parent / "cron_job_ownership.json"
+    monkeypatch.setattr(tool.paths, "job_ownership_path", lambda: ownership)
+    cron.save_job_ownership(ownership, {"jobs": {
+        cron.PORTAL_JOB_NAME: {"id": "job-1", "name": cron.PORTAL_JOB_NAME},
+    }})
 
     calls = []
     route = SimpleNamespace(dated=True, status=200)
@@ -64,21 +70,22 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(publictransport.PinnedHTTPSTransport, "fetch", lambda self, url, **kw: fetch(url, **kw))
     settings = {"discovery_mode": "active"}
-    execution = SimpleNamespace(execution_id="portal-run-1")
+    execution = SimpleNamespace(job_id="job-1", job_name=cron.PORTAL_JOB_NAME,
+                                execution_id="portal-run-1", profile="owner")
     handlers, hooks = {}, {}
     ctx = SimpleNamespace(
-        get_config=settings.get, current_cron_execution=lambda: execution,
+        get_config=settings.get, current_cron_execution=lambda: execution, profile_name="owner",
         register_tool=lambda name, category, schema, handler, **kw: handlers.update({name: handler}),
         register_hook=lambda name, hook: hooks.update({name: hook}),
     )
     tool.register_tool(ctx)
 
-    def adopt(receipt, url=URL, *, goal=GOAL, reason=REASON):
+    def adopt(receipt, url=URL, *, goal=GOAL, reason=REASON, session_id=None):
         return json.loads(handlers[tool.TOOL_NAME]({"url": url, "goal": goal, "reason": reason,
-                                                   "evidence_receipt": receipt}))
+                                                   "evidence_receipt": receipt}, session_id=session_id))
 
     return SimpleNamespace(store=store, tool=tool, ctx=ctx, adopt=adopt, calls=calls, fetch=fetch, route=route,
-                           settings=settings, execution=execution, hooks=hooks)
+                           settings=settings, execution=execution, hooks=hooks, handlers=handlers)
 
 
 def search_hit(store, *urls):
@@ -170,7 +177,8 @@ def test_private_or_ip_url_is_refused(env, url):
 @pytest.mark.parametrize("host", ["private.example", "multicast.example"])
 def test_public_read_link_that_resolves_to_non_public_dns_is_refused(env, host):
     url = f"https://{host}/forecast.xml"
-    receipt = discovery_search.record_public_read(env.store, route="web_extract", urls=[url])
+    receipt = discovery_search.record_public_read(
+        env.store, route="web_extract", urls=[url], provenance=discovery_search.FOUND_IN_CONTENT)
     assert env.adopt(receipt, url)["status"] == "url_rejected"
     assert env.calls == []
 
@@ -248,24 +256,19 @@ def test_recorded_read_from_an_existing_lease_can_supply_a_url(env):
     notices = importlib.import_module(f"{env.tool.__package__}.secretary_portal_notices")
     observation, = notices._observations_receipt()["observations"]
     assert observation["public_read"] == {"urls": [parent, URL], "evidence_receipt": receipt}
-    assert env.adopt(observation["public_read"]["evidence_receipt"])["status"] == "adopted"
+    assert env.adopt(receipt, parent)["status"] == "already_watched"
+    assert env.adopt(receipt)["status"] == "adopted"
     assert [url for url, _ in env.calls] == [parent, URL]
+    env.store.clock._now += timedelta(days=7)
+    assert env.adopt(receipt, parent)["status"] == "revived"
+    assert [url for url, _ in env.calls] == [parent, URL, parent]
 
 
-def test_portal_public_connector_read_is_journaled_but_private_read_is_not(env, monkeypatch):
-    cron = importlib.import_module(f"{env.tool.__package__.split('.')[0]}.cron")
-    ownership = env.store.root.parent / "cron_job_ownership.json"
-    monkeypatch.setattr(env.tool.paths, "job_ownership_path", lambda: ownership)
-    cron.save_job_ownership(ownership, {"jobs": {
-        cron.PORTAL_JOB_NAME: {"id": "job-1", "name": cron.PORTAL_JOB_NAME},
-    }})
-    env.execution.job_id = "job-1"
-    env.execution.job_name = cron.PORTAL_JOB_NAME
-    env.execution.profile = "owner"
-    env.ctx.profile_name = "owner"
+def test_portal_public_connector_read_is_journaled_but_private_read_is_not(env):
     transform = env.hooks["transform_tool_result"]
-    body = json.dumps({"results": [{"url": "https://wind.example/news", "content": f"[Feed]({URL})"}]})
+    page = "https://wind.example/news"
+    body = json.dumps({"results": [{"url": page, "content": f"[Feed]({URL})"}]})
     assert transform(tool_name="mcp_gmail_read", result=body, status="ok") is None
     assert not (env.store.root / discovery_search.JOURNAL_NAME).exists()
-    public_result = json.loads(transform(tool_name="web_extract", result=body, status="ok"))
+    public_result = json.loads(transform(tool_name="web_extract", args={"urls": [page]}, result=body, status="ok"))
     assert env.adopt(public_result["evidence_receipt"])["status"] == "adopted"

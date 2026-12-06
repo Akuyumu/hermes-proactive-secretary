@@ -1,7 +1,6 @@
 """Review public source leases and extend them on fresh collector evidence."""
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -15,7 +14,7 @@ from proactive_pilot.state import StateStore
 from proactive_pilot.watchstore import WatchError, validate_public_topic
 
 from .. import paths
-from .secretary_adopt_source import MAX_REASON, _discovery_active, _private_context, _refused
+from .secretary_adopt_source import MAX_REASON, _attested_run, _discovery_active, _private_context, _refused
 
 REVIEW_NAME = "secretary_review_sources"
 RENEW_NAME = "secretary_renew_source"
@@ -27,8 +26,8 @@ REVIEW_SCHEMA = {
 RENEW_SCHEMA = {
     "name": RENEW_NAME,
     "description": (
-        "Renew or revive a reviewable source. The collector reads it once and requires new dated "
-        "evidence. Explain why the source is worth keeping in short public wording."
+        "Renew or revive a reviewable source during an owned portal run. The collector reads it "
+        "once and requires new dated evidence. Explain why the source is worth keeping in short public wording."
     ),
     "parameters": {
         "type": "object",
@@ -84,6 +83,9 @@ def _renew(args, ctx, session_id):
     if (not isinstance(lease_id, str) or not lease_id or not isinstance(observation, str)
             or len(observation) > MAX_REASON or type(horizon) is not int or not 7 <= horizon <= 30):
         return _refused("invalid_args")
+    run = _attested_run(ctx)
+    if run is None:
+        return _refused("unattested_execution")
 
     store = _store()
     now = store.clock.now()
@@ -96,13 +98,6 @@ def _renew(args, ctx, session_id):
     deadline = datetime.fromisoformat(row["deadline"])
     if active and now + timedelta(days=horizon) <= deadline:
         return _refused("not_reviewable")
-    get_execution = getattr(ctx, "current_cron_execution", None)
-    execution = get_execution() if callable(get_execution) else None
-    run_id = getattr(execution, "execution_id", None)
-    if not isinstance(run_id, str) or not run_id:
-        return _refused("not_reviewable")
-    run = hashlib.sha256(run_id.encode()).hexdigest()
-
     try:
         if leases.renewals_in_run(store, run) >= leases.MAX_INFERRED_RENEWALS:
             raise leases.RenewalBudgetExhausted([lease_id])

@@ -76,8 +76,6 @@ A global pause is absolute: reminders stay registered but are not read or sent u
 
 ## The tools your agent gets
 
-Eight tools, each with one narrow job:
-
 | Tool | Purpose |
 |---|---|
 | `secretary_onboarding` | Inspect and confirm setup |
@@ -88,6 +86,11 @@ Eight tools, each with one narrow job:
 | `secretary_draft` | Stage a draft for approval |
 | `secretary_guidance` | Close or reopen a topic |
 | `secretary_acknowledge` | Record `done`, `later` or `stop` |
+| `secretary_discovery_search` | Search using a public phrase and journal the query once per owned portal run |
+| `secretary_adopt_source` | Start a source lease with eligible public provenance from a profile-local plugin receipt |
+| `secretary_review_sources` | List up to ten leases that need review |
+| `secretary_renew_source` | Renew or revive a reviewable source with fresh dated evidence in an owned portal run |
+| `secretary_interest` | Keep or dismiss an existing interest at the owner's explicit request |
 
 `secretary_acknowledge` writes only from an attested foreground turn of your profile; it refuses scheduled runs, delegated children and replayed transcripts.
 

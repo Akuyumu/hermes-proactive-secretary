@@ -36,6 +36,22 @@ One busy watch therefore does not consume another watch's rotation position.
 Legacy global cursor state is migrated to the current watch when first seen; no
 source is deleted.
 
+## Portal discovery and source leases
+
+`secretary_discovery_search` journals one sanitized public query per attested
+owned portal run. It skips the search when the private context snapshot is
+invalid. The journal syncs the pending query before dispatch and repairs a torn
+tail before appending.
+
+With public discovery active, `secretary_adopt_source` checks the URL against a
+receipt issued by the plugin within the owning profile's trust boundary.
+Eligible provenance is a search result (`search_result`), a link found in
+fetched content (`found_in_content`), or a read of an active or lapsed leased
+source (`leased_read`). An extract target is ineligible even when the returned
+content links back to it. The owner must explicitly name a privately shared
+source. Adoption makes one bounded source probe. Adoption and renewal budgets
+require an attested owned portal run.
+
 ## Limits
 
 These controls make coverage fairer within the unchanged budget, spend and

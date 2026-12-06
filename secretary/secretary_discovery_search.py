@@ -7,7 +7,7 @@ from typing import Any
 from proactive_pilot.clock import Clock
 from proactive_pilot.contextsnapshot import context_texts, load_context_snapshot
 from proactive_pilot.discovery_search import MAX_LIMIT, SearchInputError, _run_search
-from proactive_pilot.state import StateStore
+from proactive_pilot.state import CorruptStateError, StateStore
 
 from .. import paths
 from .secretary_portal_notices import _host_identity
@@ -42,7 +42,10 @@ def _dispatch(args: dict, ctx: Any) -> dict:
         return {"outcome": "skipped", "results": [], "error_class": refusal["status"]}
 
     store = StateStore(paths.state_dir(), Clock())
-    context = context_texts(load_context_snapshot(store, store.clock.now()))
+    try:
+        context = context_texts(load_context_snapshot(store, store.clock.now(), strict=True))
+    except CorruptStateError:
+        return {"outcome": "skipped", "results": [], "error_class": "context_unavailable"}
     return _run_search(
         args.get("query"), store=store, limit=args.get("limit", 5), purpose=args.get("purpose"),
         private_context=context, run_id=identity["execution_id"],

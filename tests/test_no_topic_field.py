@@ -90,7 +90,8 @@ def test_settings_projection_shows_pins_and_health_not_topics(store, plugin):
             "at": (at + timedelta(minutes=index)).isoformat(),
             "query": f"wind forecasts update {index} private@example.test",
         })
-    discovery_search.record_public_read(store, route="fixture", urls=[SOURCE["url"]])
+    discovery_search.record_public_read(
+        store, route="web_search", urls=[SOURCE["url"]], provenance=discovery_search.SEARCH_RESULT)
 
     actions = setup.SetupActions(
         {}, config_path=paths.user_config_path(), preferences_path=paths.preferences_path(),

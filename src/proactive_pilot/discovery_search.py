@@ -24,6 +24,9 @@ from .searchbridge import (
 
 JOURNAL_NAME = "discovery-queries.jsonl"
 MAX_LIMIT = 10
+SEARCH_RESULT = "search_result"
+FOUND_IN_CONTENT = "found_in_content"
+LEASED_READ = "leased_read"
 _WORD_RE = re.compile(r"[^\W_]+")
 _IDENTIFIER_RE = re.compile(
     r"(?:\b[a-z][a-z0-9+.-]*:)?//\S+"
@@ -91,26 +94,44 @@ def receipt_urls(urls) -> list[str]:
     return sorted(refs)
 
 
-def journaled_urls(store, receipt: str) -> set[str]:
+def journaled_read(store, receipt: str) -> tuple[dict[str, str], set[str]]:
+    """Return recorded discovery provenance and separately recorded fetch-target digests."""
+    route = None
     try:
-        with open(store.root / JOURNAL_NAME, encoding="utf-8", opener=_journal_opener) as journal:
+        with open(store.root / JOURNAL_NAME, "rb", opener=_journal_opener) as journal:
             fcntl.flock(journal, fcntl.LOCK_SH)
             for line in journal:
+                if not line.endswith(b"\n"):
+                    break
                 row = json.loads(line)
-                if row.get("receipt") == receipt and row.get("outcome") == "completed":
-                    return set(row.get("url_refs", []))
+                if row.get("receipt") != receipt:
+                    continue
+                if row.get("outcome") == "pending":
+                    route = row.get("route")
+                if row.get("outcome") != "completed":
+                    continue
+                refs = row.get("url_refs", {})
+                if isinstance(refs, dict):
+                    return refs, set(row.get("fetch_target_refs", []))
+                # Older search receipts have a known route. Older extract
+                # receipts mixed fetch targets and discovered links in one list.
+                if row.get("route", route) in ("web_search", "native_web_search", "provided_bridge"):
+                    return dict.fromkeys(refs, SEARCH_RESULT), set()
+                return {}, set(refs)
     except FileNotFoundError:
         pass
-    return set()
+    return {}, set()
 
 
 def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
     """Project the newest search times and public queries without result data."""
     recent = deque(maxlen=limit)
     try:
-        with open(store.root / JOURNAL_NAME, encoding="utf-8", opener=_journal_opener) as journal:
+        with open(store.root / JOURNAL_NAME, "rb", opener=_journal_opener) as journal:
             fcntl.flock(journal, fcntl.LOCK_SH)
             for line in journal:
+                if not line.endswith(b"\n"):
+                    break
                 try:
                     row = json.loads(line)
                     if not isinstance(row, dict) or row.get("outcome") != "pending":
@@ -125,29 +146,63 @@ def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
     return list(reversed(recent))
 
 
-def record_public_read(store, *, route: str, urls) -> str | None:
-    refs = receipt_urls(urls)
-    if not refs:
+def record_public_read(store, *, route: str, urls, provenance: str, fetch_targets=()) -> str | None:
+    targets = set(receipt_urls(fetch_targets))
+    refs = {ref: provenance for ref in receipt_urls(urls) if ref not in targets}
+    if not refs and not targets:
         return None
     receipt = uuid4().hex
-    _append_journal(store.root / JOURNAL_NAME, {
+    row = {
         "receipt": receipt, "outcome": "completed", "route": route, "url_refs": refs,
         "at": store.clock.now().isoformat(),
-    })
+    }
+    if targets:
+        row["fetch_target_refs"] = sorted(targets)
+    _append_journal(store.root / JOURNAL_NAME, row)
     return receipt
 
 
+def _repair_journal_tail(journal, end: int) -> int:
+    if end == 0:
+        return 0
+    journal.seek(end - 1)
+    if journal.read(1) == b"\n":
+        return end
+
+    cursor = end
+    while cursor:
+        start = max(0, cursor - 4096)
+        journal.seek(start)
+        newline = journal.read(cursor - start).rfind(b"\n")
+        if newline >= 0:
+            return journal.truncate(start + newline + 1)
+        cursor = start
+    return journal.truncate(0)
+
+
 def _append_journal(path, record: dict, *, once: bool = False) -> bool:
-    with open(path, "a+", encoding="utf-8", opener=_journal_opener) as journal:
+    with open(path, "a+b", opener=_journal_opener) as journal:
         fcntl.flock(journal, fcntl.LOCK_EX)
+        previous_size = journal.seek(0, os.SEEK_END)
+        size = _repair_journal_tail(journal, previous_size)
+        if size == 0:
+            # The first writer under this lock makes the directory entry durable.
+            # Sync before writing so a failed sync leaves the next writer a retry.
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         if once:
             journal.seek(0)
             # Claim the run under the same lock as the append. A pending row
             # still spends the run if the process stops after dispatch.
-            marker = f'"receipt": "{record["receipt"]}"'
+            marker = f'"receipt": "{record["receipt"]}"'.encode()
             if any(marker in line for line in journal):
+                if size != previous_size:
+                    os.fsync(journal.fileno())
                 return False
-        journal.write(json.dumps(record) + "\n")
+        journal.write((json.dumps(record) + "\n").encode())
         journal.flush()
         os.fsync(journal.fileno())
     return True
@@ -214,6 +269,6 @@ def _run_search(query, *, store, route=None, limit, purpose,
 
     final = {"receipt": receipt, "outcome": outcome, "results": len(results),
              "error_class": error_class}
-    refs = receipt_urls(result["url"] for result in results)
+    refs = dict.fromkeys(receipt_urls(result["url"] for result in results), SEARCH_RESULT)
     _append_journal(path, {**final, "url_refs": refs} if refs else final)
     return {**final, "results": results}
