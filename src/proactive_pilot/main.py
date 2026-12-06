@@ -941,6 +941,16 @@ def _run_once(args: argparse.Namespace, *, evaluator=None, location_http=None) -
             _emit("")
             return 0
 
+        ctx = getattr(args, "native_ctx", None)
+        if ctx is not None and not (args.fixture or args.canary or getattr(args, "no_model", False)):
+            from .native_runtime import model_lane_allowed
+            allowed, _ = model_lane_allowed(ctx)
+            if not allowed:
+                # Persist source observations without advancing the inference record.
+                store.save("notify_state.json", state)
+                print("[secretary] judgment skipped: model lane unavailable", file=sys.stderr)
+                return 0
+
         if args.fixture:
             ev = evaluator or _fixture_evaluator(args.fixture)
         else:
