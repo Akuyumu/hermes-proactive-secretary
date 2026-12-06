@@ -1173,6 +1173,8 @@ def _jobs_human(jobs: dict[str, Any]) -> str:
 
 
 def status_command(args: argparse.Namespace) -> int:
+    from proactive_pilot.legacy_topics import migrated_count
+
     as_json = bool(getattr(args, "json", False))
     state = _read_json(paths.state_dir() / "notify_state.json")
     reminders = _read_json(paths.state_dir() / "reminders.json")
@@ -1222,6 +1224,12 @@ def status_command(args: argparse.Namespace) -> int:
     health_incident = projection.get("health_incident")
     prepare_queue = dict(projection.get("prepare_queue") or {"ready": 0, "error": ""})
     lease_counts = projection.get("source_leases") or secretary_status.lease_counts()
+    try:
+        legacy_topics = {"migrated": migrated_count(paths.state_dir())}
+        legacy_topics_line = f"{legacy_topics['migrated']} migrated"
+    except (OSError, ValueError) as exc:
+        legacy_topics = {"error": type(exc).__name__}
+        legacy_topics_line = f"unavailable ({legacy_topics['error']})"
     job_states = dict(projection.get("jobs") or {})
     owned_names = [str(j.get("name") or "") for j in projection.get("owned_jobs") or []
                    if isinstance(j, dict)]
@@ -1272,6 +1280,7 @@ def status_command(args: argparse.Namespace) -> int:
         "health_incident": health_incident.get("incident"),
         "prepare_queue": prepare_queue,
         "source_leases": lease_counts,
+        "legacy_topics": legacy_topics,
         "counts": {
             "active_reminders": active_reminders,
             "explicit_preferences": len(prefs.get("explicit", [])),
@@ -1307,6 +1316,7 @@ def status_command(args: argparse.Namespace) -> int:
         f"  last monitoring run: {payload['last_monitoring_run'] or 'never recorded'}",
         f"  active reminders: {active_reminders}",
         f"  {secretary_status.render_lease_counts(lease_counts)}",
+        f"  legacy topics: {legacy_topics_line}",
         f"  model route   : strict_active={payload['strict_active']}"
         + (f" blockers={'; '.join(payload['model_blockers'])}" if payload['model_blockers'] else ""),
         f"  model capability: {model_capability.get('status', 'unknown')}"

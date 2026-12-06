@@ -43,6 +43,10 @@ class LeaseNotFound(LeaseError):
     """No lease matches the named interest."""
 
 
+class PinLimitReached(LeaseError):
+    """A caller's active pin limit has been reached."""
+
+
 class AdoptionRefused(LeaseError):
     """Adoption failed a URL or budget check."""
 
@@ -400,17 +404,27 @@ def sweep_expired(store, *, now=None) -> list[dict]:
         return changed
 
 
-def lease_state(store, *, now=None) -> dict:
-    """Read effective statuses, including unswept expiry, without writing."""
-    now = _now(store, now)
+def _read_store(store):
     if hasattr(store, "root"):
         try:
             with _directory(store) as directory:
-                data = _read(directory)
+                return _read(directory)
         except FileNotFoundError:
-            data = _empty()
-    else:
-        data = _validate_document(store.load(LEASE_FILE, _empty(), strict=True))
+            return _empty()
+    return _validate_document(store.load(LEASE_FILE, _empty(), strict=True))
+
+
+def count_owner_pins_for_reference(store, reference) -> int:
+    """Count goals pinned under a reference, including later owner changes."""
+    data = _read_store(store)
+    return sum(row["source"] == _OWNER_SOURCE and reference in data["observations"].get(key, {})
+               for key, row in data["leases"].items())
+
+
+def lease_state(store, *, now=None) -> dict:
+    """Read effective statuses, including unswept expiry, without writing."""
+    now = _now(store, now)
+    data = _read_store(store)
     counts = {"active": 0, "lapsed": 0, "pinned": 0}
     for record in data["leases"].values():
         active = _active(record, now)
@@ -499,21 +513,29 @@ def _matching_leases(data, goal):
     return [row for row in data["leases"].values() if row["goal"].casefold() == goal.casefold()]
 
 
-def _pin_goal(data, *, goal, reference, now, refresh=False):
+def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner statement",
+              only_new=False, pin_cap=None):
     prior = data["leases"].get(_identity(goal, _OWNER_SOURCE))
     withdrawn_at = data["withdrawals"].get(goal.casefold())
+    if only_new and (prior is not None or withdrawn_at is not None):
+        return None
     if withdrawn_at is not None and _timestamp(withdrawn_at) > now:
         return None
     active = prior is not None and _active(prior, now)
     if active and prior["origin"] == "owner" and (
             not refresh or prior["authority"]["reference"] == reference):
         return None
+    if pin_cap is not None and (not active or prior["origin"] != "owner"):
+        pinned = sum(row["origin"] == "owner" and _active(row, now)
+                     for row in data["leases"].values())
+        if pinned >= pin_cap:
+            raise PinLimitReached("active owner pin cap reached")
     data["withdrawals"].pop(goal.casefold(), None)
     record = _transition(
         data, action="renew" if active else "revive" if prior else "grant",
         goal=goal, source=_OWNER_SOURCE, authority={"class": "owner", "reference": reference},
         evidence={"ref": reference, "at": now}, horizon_days=_PIN_HORIZON,
-        judgement="owner statement", now=now, pin=True,
+        judgement=judgement, now=now, pin=True,
     )
     if record is not prior:
         _record(data, record)
@@ -575,16 +597,19 @@ def dismiss_interest(store, *, goal, reference, replacement=None, now=None) -> l
 
 
 def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,
-                          now=None, require_existing=False) -> list[dict]:
+                          now=None, require_existing=False, judgement="owner statement",
+                          only_new=False, pin_cap=None) -> list[dict]:
     """Apply an explicit owner statement or correction to its named goal.
 
     A correction blocks the old goal and can pin its explicitly named
     replacement in the same durable write. A keep request requires an existing
-    interest and refreshes its owner reference.
+    interest and refreshes its owner reference. Imports can pass `only_new`
+    to preserve existing pin history and `pin_cap` to limit active pins.
     """
     now = _now(store, now)
     goal = public_lease_text(goal)
     reference = _token(reference)
+    judgement = public_lease_text(judgement)
     if replacement is not None:
         replacement = public_lease_text(replacement)
         if not withdraw or replacement.casefold() == goal.casefold():
@@ -607,7 +632,9 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
                 changed.append(record)
             goal = replacement
         if goal is not None:
-            record = _pin_goal(data, goal=goal, reference=reference, now=now, refresh=require_existing)
+            record = _pin_goal(data, goal=goal, reference=reference, now=now,
+                               refresh=require_existing, judgement=judgement,
+                               only_new=only_new, pin_cap=pin_cap)
             if record is not None:
                 changed.append(record)
             pin_id = _identity(goal, _OWNER_SOURCE)

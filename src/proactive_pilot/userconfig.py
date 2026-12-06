@@ -1186,6 +1186,34 @@ class LoadedConfig:
         }
 
 
+def _read_config_file(path: str | Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(
+            f"cannot read user configuration {path}: {exc}",
+            remedy="fix or remove the file, or re-run `hermes secretary configure init`",
+        ) from exc
+
+
+def read_legacy_topic_settings(path: str | Path, *, native: Any = None) -> dict:
+    """Read the raw topic settings, including a file at an older config version."""
+    config = {}
+    getter = _native_getter(native)
+    if getter is not None:
+        flat = getter("public_interests", _UNSET)
+        if flat is not _UNSET:
+            config["public_interests"] = flat
+    state, blob = _read_native_setting(native)
+    if state == "invalid":
+        raise ConfigError(f"invalid native user_config setting: {blob}")
+    if state == "ok":
+        config[NATIVE_SETTINGS_KEY] = blob
+    if Path(path).exists():
+        config["user_config.json"] = _read_config_file(path)
+    return config
+
+
 def load_user_config(
     path: str | Path | None = None,
     *,
@@ -1225,14 +1253,7 @@ def load_user_config(
         # An opaque native configuration is authoritative over a local file.
         raw, source = native_raw, "native"
     elif path is not None and Path(path).exists():
-        try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ConfigError(
-                f"cannot read user configuration {path}: {exc}",
-                remedy="fix or remove the file, or re-run `hermes secretary configure init`",
-            ) from exc
-        source = "file"
+        raw, source = _read_config_file(path), "file"
 
     if flat_state == "ok":
         # Flat form fields are per-field authoritative and preserve everything
@@ -1519,5 +1540,5 @@ __all__ = [
     "ConfigError", "LoadedConfig", "default_config", "validate_config",
     "load_user_config", "migrate_legacy", "migrate_config", "policy_overrides",
     "apply_user_config", "native_flat_values", "native_flat_changes",
-    "project_native_settings", "schema_summary",
+    "project_native_settings", "read_legacy_topic_settings", "schema_summary",
 ]
