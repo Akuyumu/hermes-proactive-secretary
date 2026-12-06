@@ -142,7 +142,7 @@ def _turn_ref(session_id: str, text: str, at: float) -> str:
 
 def remember_human_turn(ctx: Any, *, session_id: Any, user_message: Any,
                         platform: Any = "", chat_type: Any = "",
-                        at: float | None = None) -> dict[str, Any] | None:
+                        at: float | None = None, turn_id: str = "") -> dict[str, Any] | None:
     """Store the actual eligible human turn for later exact-quote capture."""
     text = _clean(user_message)
     sid = _clean(session_id, 200)
@@ -157,6 +157,8 @@ def remember_human_turn(ctx: Any, *, session_id: Any, user_message: Any,
         "at": stamp,
         "ref": _turn_ref(sid, text, stamp),
     }
+    if turn_id:
+        record["turn_id"] = turn_id
     previous = _get(ctx, TURN_KEY)
     rows = list(previous) if isinstance(previous, list) else []
     cutoff = stamp - TURN_TTL_SECONDS
@@ -631,7 +633,7 @@ def _eligible_human_turn(platform: Any, user_message: Any, *, chat_type: str = "
 
 def responsibility_context(ctx: Any, *, platform: Any, user_message: Any,
                            session_id: Any = "", chat_type: str = "",
-                           is_shared: bool = False) -> str | None:
+                           is_shared: bool = False, turn_id: str = "") -> str | None:
     """Store the human turn and offer exact capture instructions when relevant."""
     if not _eligible_human_turn(platform, user_message, chat_type=chat_type,
                                 is_shared=is_shared):
@@ -640,7 +642,7 @@ def responsibility_context(ctx: Any, *, platform: Any, user_message: Any,
     if not sid:
         return None
     turn = remember_human_turn(ctx, session_id=sid, user_message=user_message,
-                               platform=platform, chat_type=chat_type)
+                               platform=platform, chat_type=chat_type, turn_id=turn_id)
     if turn is None:
         return None
     pending_lines = ""

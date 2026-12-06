@@ -52,7 +52,7 @@ _INTEREST_WITHDRAWAL = re.compile(
 )
 _INTEREST_PIN = re.compile(
     r"(?:watch|follow|track|keep an eye on|(?:i am|i['’]m) (?:still |again )?interested in) "
-    r"(?P<goal>.+)", re.IGNORECASE,
+    r"(?P<goal>.+?)(?: again)?", re.IGNORECASE,
 )
 _LOG = logging.getLogger(__name__)
 
@@ -535,7 +535,8 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
             from .secretary_responsibilities import responsibility_context
             responsibility = responsibility_context(
                 ctx, platform=platform, user_message=user_message,
-                session_id=session_id, chat_type=chat_type, is_shared=is_shared)
+                session_id=session_id, chat_type=chat_type, is_shared=is_shared,
+                turn_id=str(kwargs.get("turn_id") or "") if not kwargs.get("parent_session_id") else "")
         except Exception:  # noqa: BLE001 - a capture hint never breaks a turn
             responsibility = None
         pending = pending_context(ctx, service, platform=platform, user_message=user_message,

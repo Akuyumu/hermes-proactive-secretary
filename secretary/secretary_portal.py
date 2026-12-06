@@ -100,6 +100,8 @@ PROMPT = (
     "prompt. Apply explicit corrections, preserve "
     "standing obligations and temporary scope, and never treat thanks, silence, "
     "or non-response as a request to drop an obligation or as learned dislike. "
+    "When the owner dismisses something you raised, record it with `secretary_interest` "
+    "rather than deciding on your own to stop mentioning it. "
     "Consult active owner guidance before proposing anything; previous answers "
     "and planning logs are history, not new evidence."
     "Leave every approval-required action unexecuted and surface a concrete "

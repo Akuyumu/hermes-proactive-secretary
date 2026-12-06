@@ -33,6 +33,7 @@ provides_tools:
   - secretary_guidance
   - secretary_acknowledge
   - secretary_discovery_search
+  - secretary_interest
 provides_hooks:
   - pre_llm_call
 

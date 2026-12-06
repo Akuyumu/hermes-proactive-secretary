@@ -160,6 +160,51 @@ def test_pinned_owner_lease_survives_sweep(store):
             store, **_request(store, "lapse", source=pin["source"], authority=pin["authority"]))
 
 
+def test_dismissal_demotes_a_pin_without_losing_its_history(store):
+    pin = _pin(store)
+    now = _advance(store, 365)
+    reference = "conversation:dismiss"
+    demoted = leases.demote_pin(store, goal=GOAL, reference=reference)
+    assert demoted == {
+        **pin, "origin": "inferred", "demoted_at": now.isoformat(), "demoted_by": reference,
+        "deadline": (now + timedelta(days=14)).isoformat(), "revision": pin["revision"] + 1,
+    }
+    assert leases.demote_pin(store, goal=GOAL, reference=reference) == demoted
+    assert leases.lease_state(store) == {
+        "revision": demoted["revision"], "active": 1, "lapsed": 0, "pinned": 0,
+        "leases": {pin["id"]: demoted},
+    }
+    _advance(store, 14)
+    assert leases.sweep_expired(store)[0]["status"] == "lapsed"
+
+
+def test_demoted_pin_renews_only_with_fresh_evidence(store):
+    pin = _pin(store)
+    _advance(store, 2)
+    demoted = leases.demote_pin(store, goal=GOAL, reference="conversation:dismiss")
+    _advance(store, 1)
+    request = _request(store, "renew", source=pin["source"], ref="observation-2", horizon_days=14)
+    assert leases.upsert_lease(store, **{**request, "evidence": pin["evidence"]}) == demoted
+    for evidence in (
+        None, {"ref": "fetch:ok", "at": store.clock.now()},
+        {"ref": "observation-old", "at": demoted["demoted_at"]},
+    ):
+        with pytest.raises(leases.RenewalNeedsFreshEvidence):
+            leases.upsert_lease(store, **{**request, "evidence": evidence})
+    assert leases.lease_state(store)["revision"] == demoted["revision"]
+    renewed = leases.renew_for_wake(store, [request])[0]
+    assert renewed["origin"] == "inferred"
+    assert renewed["deadline"] > demoted["deadline"]
+    _advance(store, 14)
+    assert leases.sweep_expired(store)[0]["id"] == renewed["id"]
+    revived = leases.upsert_lease(store, **_request(store, "revive", source=pin["source"],
+                                                   ref="observation-3"))
+    assert revived["origin"] == "inferred"
+    assert revived["status"] == "active"
+    assert revived["demoted_at"] == demoted["demoted_at"]
+    assert revived["granted_at"] == pin["granted_at"]
+
+
 def test_pinning_an_interest_does_not_pin_its_urls(store, monkeypatch):
     hook = _conversation_hook(store, monkeypatch)
     hook(platform="cli", user_message=f"I'm interested in {GOAL}.", turn_id="pin")

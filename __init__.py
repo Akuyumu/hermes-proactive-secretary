@@ -16,6 +16,7 @@ _PORTAL_NOTICE_REGISTRATION: dict = {}
 _GUIDANCE_REGISTRATION: dict = {}
 _ACKNOWLEDGE_REGISTRATION: dict = {}
 _DISCOVERY_SEARCH_REGISTRATION: dict = {}
+_INTEREST_REGISTRATION: dict = {}
 
 
 def _plugin_root() -> Path:
@@ -165,6 +166,15 @@ def register(ctx) -> None:
         _DISCOVERY_SEARCH_REGISTRATION.update({
             "discovery_search_tool": False,
             "discovery_search_tool_error": type(exc).__name__,
+        })
+
+    try:
+        from .secretary.secretary_interest_tool import register_tool as register_interest_tool
+        _INTEREST_REGISTRATION.update(register_interest_tool(ctx))
+    except Exception as exc:  # noqa: BLE001 - registration stays optional
+        _INTEREST_REGISTRATION.update({
+            "interest_tool": False,
+            "interest_tool_error": type(exc).__name__,
         })
 
     ctx.register_cli_command(

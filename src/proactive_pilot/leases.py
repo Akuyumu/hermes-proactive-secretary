@@ -23,6 +23,7 @@ MAX_INFERRED_RENEWALS = 4
 EXPIRY_RESERVATION = timedelta(days=3)
 _OWNER_SOURCE = {"kind": "owner_statement", "url": ""}
 _PIN_HORIZON = 30
+_INFERRED_HORIZON = 14
 _TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}")
 _NON_OBSERVATION_REFS = {"fetch", "http", "transport", "memory", "rationale", "success", "ok"}
 
@@ -33,6 +34,10 @@ class LeaseError(ValueError):
 
 class LeaseConflict(LeaseError):
     """The document revision changed since the caller read it."""
+
+
+class LeaseNotFound(LeaseError):
+    """No lease matches the named interest."""
 
 
 class RenewalNeedsFreshEvidence(LeaseError):
@@ -205,7 +210,8 @@ def _active(record, now):
         record["origin"] == "owner" or _timestamp(record["deadline"]) > now)
 
 
-def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now):
+def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now,
+                pin=False):
     lease_id = _identity(goal, source)
     prior = data["leases"].get(lease_id)
     if action == "lapse":
@@ -222,7 +228,9 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
         raise OwnerCorrection("owner_correction")
     evidence = _evidence(evidence, now)
     authority = _authority(authority)
-    origin = "owner" if source == _OWNER_SOURCE else "inferred"
+    origin = prior["origin"] if prior else "owner" if source == _OWNER_SOURCE else "inferred"
+    if pin:
+        origin = "owner"
     if origin == "owner" and authority["class"] != "owner":
         raise LeaseError("a pin requires owner authority")
     seen_at = data["observations"].get(lease_id, {}).get(evidence["ref"])
@@ -236,10 +244,12 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
         if prior is None:
             raise LeaseError("lease does not exist")
         observed_at = _timestamp(evidence["at"])
-        renewed_at = _timestamp(prior["renewed_at"])
-        # An explicit new owner turn can restore a pin at the same clock tick.
-        same_tick_pin = origin == "owner" and action == "revive" and observed_at == renewed_at
-        if observed_at <= renewed_at and not same_tick_pin:
+        fresh_after = _timestamp(prior["renewed_at"])
+        if origin == "inferred" and "demoted_at" in prior:
+            fresh_after = max(fresh_after, _timestamp(prior["demoted_at"]))
+        # A new owner turn can reassert a pin at the same clock tick.
+        same_tick_pin = origin == "owner" and (pin or action == "revive") and observed_at == fresh_after
+        if observed_at <= fresh_after and not same_tick_pin:
             raise RenewalNeedsFreshEvidence("observation must be newer than the last renewal")
         if (action == "renew") != _active(prior, now):
             raise LeaseError("renew requires an active lease and revive requires a lapsed lease")
@@ -253,13 +263,18 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
             record["origin"] == "inferred" and _active(record, now)
             for record in data["leases"].values()) >= MAX_ACTIVE_INFERRED:
         raise LeaseError("active inferred lease cap reached")
-    return {
+    record = {
         "id": lease_id, "goal": prior["goal"] if prior else goal, "source": source,
         "origin": origin, "authority": authority, "evidence": evidence,
         "granted_at": prior["granted_at"] if prior else now.isoformat(),
         "renewed_at": now.isoformat(), "deadline": deadline.isoformat(),
         "judgement": judgement, "status": "active",
     }
+    if prior:
+        for field in ("demoted_at", "demoted_by", "dismissed_by"):
+            if field in prior:
+                record[field] = prior[field]
+    return record
 
 
 def _record(data, record):
@@ -443,13 +458,92 @@ class LeaseSelection:
         return selected
 
 
+def _matching_leases(data, goal):
+    return [row for row in data["leases"].values() if row["goal"].casefold() == goal.casefold()]
+
+
+def _pin_goal(data, *, goal, reference, now, refresh=False):
+    prior = data["leases"].get(_identity(goal, _OWNER_SOURCE))
+    withdrawn_at = data["withdrawals"].get(goal.casefold())
+    if withdrawn_at is not None and _timestamp(withdrawn_at) > now:
+        return None
+    active = prior is not None and _active(prior, now)
+    if active and prior["origin"] == "owner" and (
+            not refresh or prior["authority"]["reference"] == reference):
+        return None
+    data["withdrawals"].pop(goal.casefold(), None)
+    record = _transition(
+        data, action="renew" if active else "revive" if prior else "grant",
+        goal=goal, source=_OWNER_SOURCE, authority={"class": "owner", "reference": reference},
+        evidence={"ref": reference, "at": now}, horizon_days=_PIN_HORIZON,
+        judgement="owner statement", now=now, pin=True,
+    )
+    if record is not prior:
+        _record(data, record)
+        return record
+    return None
+
+
+def _demoted_pin(record, *, reference, now):
+    return {**record, "origin": "inferred", "demoted_at": now.isoformat(),
+            "demoted_by": reference, "deadline": (now + timedelta(days=_INFERRED_HORIZON)).isoformat()}
+
+
+def demote_pin(store, *, goal, reference, now=None) -> dict:
+    """Give an owner pin an inferred deadline while preserving its history."""
+    now = _now(store, now)
+    pin_id = _identity(public_lease_text(goal), _OWNER_SOURCE)
+    reference = _token(reference)
+    with _writer(store) as (directory, data):
+        prior = data["leases"].get(pin_id)
+        if prior and prior.get("demoted_by") == reference:
+            return prior
+        if not prior or prior["origin"] != "owner" or not _active(prior, now):
+            raise LeaseNotFound("no matching active pin")
+        record = _demoted_pin(prior, reference=reference, now=now)
+        data["leases"][pin_id] = record
+        _commit(directory, data, [record])
+        return record
+
+
+def dismiss_interest(store, *, goal, reference, replacement=None, now=None) -> list[dict]:
+    """Demote the named pin or lapse the inferred leases for an unpinned goal."""
+    now = _now(store, now)
+    goal = public_lease_text(goal)
+    reference = _token(reference)
+    if replacement is not None:
+        replacement = public_lease_text(replacement)
+        if replacement.casefold() == goal.casefold():
+            raise LeaseError("replacement must name a different goal")
+    with _writer(store) as (directory, data):
+        matches = _matching_leases(data, goal)
+        if not matches:
+            raise LeaseNotFound("no matching lease")
+        if any(reference in (row.get("demoted_by"), row.get("dismissed_by")) for row in matches):
+            return []
+        pin = next((row for row in matches if row["origin"] == "owner" and _active(row, now)), None)
+        if pin:
+            changed = [_demoted_pin(pin, reference=reference, now=now)]
+        else:
+            changed = [{**row, "status": "lapsed", "dismissed_by": reference} for row in matches
+                       if row["origin"] == "inferred" and row["status"] == "active"]
+        for record in changed:
+            data["leases"][record["id"]] = record
+        if replacement is not None:
+            record = _pin_goal(data, goal=replacement, reference=reference, now=now)
+            if record is not None:
+                changed.append(record)
+        _commit(directory, data, changed)
+        return changed
+
+
 def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,
-                          now=None) -> list[dict]:
+                          now=None, require_existing=False) -> list[dict]:
     """Apply an explicit owner statement or correction to its named goal.
 
-    Only the foreground turn hook and typed owner watch controls call this.
     A correction blocks the old goal and can pin its explicitly named
-    replacement in the same durable write.
+    replacement in the same durable write. A keep request requires an existing
+    interest and refreshes its owner reference.
     """
     now = _now(store, now)
     goal = public_lease_text(goal)
@@ -459,11 +553,13 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
         if not withdraw or replacement.casefold() == goal.casefold():
             raise LeaseError("replacement must name a different goal")
     with _writer(store) as (directory, data):
+        if require_existing and not _matching_leases(data, goal):
+            raise LeaseNotFound("no matching lease")
         changed = []
         superseded = []
         if withdraw:
             key = goal.casefold()
-            matches = [row for row in data["leases"].values() if row["goal"].casefold() == key]
+            matches = _matching_leases(data, goal)
             if not matches or key in data["withdrawals"]:
                 return []
             data["withdrawals"][key] = now.isoformat()
@@ -474,21 +570,10 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
                 changed.append(record)
             goal = replacement
         if goal is not None:
+            record = _pin_goal(data, goal=goal, reference=reference, now=now, refresh=require_existing)
+            if record is not None:
+                changed.append(record)
             pin_id = _identity(goal, _OWNER_SOURCE)
-            prior = data["leases"].get(pin_id)
-            withdrawn_at = data["withdrawals"].get(goal.casefold())
-            reaffirmed = withdrawn_at is None or _timestamp(withdrawn_at) <= now
-            if reaffirmed and (prior is None or not _active(prior, now)):
-                data["withdrawals"].pop(goal.casefold(), None)
-                record = _transition(
-                    data, action="revive" if prior else "grant", goal=goal, source=_OWNER_SOURCE,
-                    authority={"class": "owner", "reference": reference},
-                    evidence={"ref": reference, "at": now}, horizon_days=_PIN_HORIZON,
-                    judgement="owner statement", now=now,
-                )
-                if record is not prior:
-                    _record(data, record)
-                    changed.append(record)
             replacement_pin = data["leases"].get(pin_id)
             if replacement_pin and _active(replacement_pin, now):
                 for record in superseded:
