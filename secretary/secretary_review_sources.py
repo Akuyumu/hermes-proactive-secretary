@@ -1,7 +1,12 @@
 """Review public source leases and extend them on fresh collector evidence."""
 from __future__ import annotations
 
+import hmac
 import json
+import os
+import secrets
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from bisect import bisect_right
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -18,10 +23,18 @@ from .secretary_adopt_source import MAX_REASON, _attested_run, _discovery_active
 
 REVIEW_NAME = "secretary_review_sources"
 RENEW_NAME = "secretary_renew_source"
+_REVIEW_PAGE_SIZE = 10
+_REVIEW_CURSOR_KEY = secrets.token_bytes(32)
 REVIEW_SCHEMA = {
     "name": REVIEW_NAME,
-    "description": "List up to ten public source leases that need a review. This is read-only.",
-    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    "description": "List public source leases that need review in read-only pages of up to ten.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "cursor": {"type": "string", "description": "The next_cursor from the previous page. Omit to start a review."},
+        },
+        "additionalProperties": False,
+    },
 }
 RENEW_SCHEMA = {
     "name": RENEW_NAME,
@@ -49,28 +62,68 @@ def _store():
     return SimpleNamespace(root=paths.state_dir(), clock=Clock())
 
 
+def _cursor_signature(root, payload):
+    return hmac.digest(_REVIEW_CURSOR_KEY, os.fsencode(root) + b"\0" + payload.encode("ascii"), "sha256").hex()
+
+
+def _review_key(deadline, lease_id, as_of):
+    until_deadline = datetime.fromisoformat(deadline) - as_of
+    if until_deadline <= timedelta(0):
+        return (1, -until_deadline, lease_id)
+    if until_deadline <= leases.EXPIRY_RESERVATION:
+        return (0, until_deadline, lease_id)
+    return (2, until_deadline, lease_id)
+
+
 def _review(args):
-    if args != {}:
+    if not isinstance(args, dict) or set(args) - REVIEW_SCHEMA["parameters"]["properties"].keys():
         return json.dumps(_refused("invalid_args"))
     store = _store()
     now = store.clock.now()
+    as_of = now
+    after = None
+    if "cursor" in args:
+        cursor = args["cursor"]
+        if not isinstance(cursor, str) or not cursor.isascii():
+            return json.dumps(_refused("invalid_cursor"))
+        payload, _, signature = cursor.partition(".")
+        if not hmac.compare_digest(signature, _cursor_signature(store.root, payload)):
+            return json.dumps(_refused("invalid_cursor"))
+        deadline, lease_id, started_at = json.loads(urlsafe_b64decode(payload))
+        as_of = datetime.fromisoformat(started_at)
+        after = _review_key(deadline, lease_id, as_of)
+
+    # Keep the deadline ordering relative to the start of the pass. Resume
+    # from the signed pair even if the boundary lease has since been renewed.
+    def sort_key(row):
+        return _review_key(row["deadline"], row["id"], as_of)
+
     records = leases.lease_state(store, now=now)["leases"].values()
     candidates = sorted(
         (row for row in records if leases.source_reviewable(row, now)),
-        key=lambda row: (row["status"] == "lapsed", row["deadline"], row["id"]),
+        key=sort_key,
     )
+    start = bisect_right(candidates, after, key=sort_key) if after is not None else 0
+    page = candidates[start:start + _REVIEW_PAGE_SIZE]
+    remaining = len(candidates) - start - len(page)
+    next_cursor = None
+    if remaining:
+        last = page[-1]
+        payload = urlsafe_b64encode(json.dumps([last["deadline"], last["id"], as_of.isoformat()]).encode()).decode("ascii")
+        next_cursor = f"{payload}.{_cursor_signature(store.root, payload)}"
     rows = [
         {"lease_id": row["id"], "goal": row["goal"], "source": row["source"],
          "status": row["status"], "deadline": row["deadline"],
          "last_evidence": {key: row["evidence"][key] for key in ("ref", "at", "source_at")
                            if key in row["evidence"]},
          "judgement": row["judgement"]}
-        for row in candidates[:10]
+        for row in page
     ]
+    pagination = {"next_cursor": next_cursor, "remaining": remaining}
     if not rows:
-        return json.dumps({"ok": True, "status": "empty", "leases": []})
+        return json.dumps({"ok": True, "status": "empty", "leases": [], **pagination})
     return ('{"ok": true, "status": "ok", "leases": [\n'
-            + ",\n".join(json.dumps(row) for row in rows) + "\n]}")
+            + ",\n".join(json.dumps(row) for row in rows) + "\n], " + json.dumps(pagination)[1:])
 
 
 def _renew(args, ctx, session_id):

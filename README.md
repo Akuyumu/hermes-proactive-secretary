@@ -88,13 +88,13 @@ A global pause is absolute: reminders stay registered but are not read or sent u
 | `secretary_acknowledge` | Apply an exact foreground `done`, `later` or `stop` reply |
 | `secretary_discovery_search` | Search using a general public phrase once per attested owned portal run |
 | `secretary_adopt_source` | With discovery active, adopt an eligible public URL using a receipt issued by the plugin within the profile's trust boundary |
-| `secretary_review_sources` | List up to ten leases that need review |
+| `secretary_review_sources` | List leases that need review in pages of up to ten. Pass `next_cursor` as `cursor` for the next page |
 | `secretary_renew_source` | With discovery active, renew or revive a reviewable source with fresh dated evidence in an owned portal run |
-| `secretary_interest` | Keep or dismiss an existing interest on an explicit foreground owner request. Refuses changes based on thanks, silence, a snooze or a question that only asks about the interest |
+| `secretary_interest` | Keep or dismiss an existing interest on an explicit private foreground owner request. Thanks, silence, a snooze or a question that only asks about the interest leave a pin unchanged. An explicit request can be phrased as a question. The tool refuses ambiguous targets |
 
 `secretary_acknowledge` writes only from an attested foreground turn of your profile; it refuses scheduled runs, delegated children and replayed transcripts.
 
-For `secretary_discovery_search`, the secretary's discovery searches are journaled before dispatch. The search provider receives the sanitized query. Native tool activity and the monitoring lane's separate adaptive searches fall outside this guarantee. A privately shared link cannot be adopted and can only be named as a source by the owner. [Public coverage and source leases](docs/public-coverage.md#portal-discovery-and-source-leases).
+For `secretary_discovery_search`, the secretary's discovery searches are journaled before dispatch. The search provider receives the sanitized query. Native tool activity and the monitoring lane's separate adaptive searches fall outside this guarantee. The plugin's provenance checks cannot certify a link from the private share alone. The owner can still name the link as a source. [Public coverage and source leases](docs/public-coverage.md#portal-discovery-and-source-leases).
 
 ## Settings
 

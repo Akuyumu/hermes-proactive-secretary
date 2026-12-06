@@ -21,7 +21,7 @@ Decide the surface from the user's words before reaching for any tool:
 |---|---|
 | follow up on / watch / track / notify me / let me know when / keep an eye on | `secretary_followup` with `action="create"` — this is the secretary's own store |
 | stop raising a named topic / exams are over | Propose `secretary_guidance` with `action="close"` and the owner's labels. Apply it only after the owner confirms with the exact returned sentence |
-| keep or dismiss an existing interest | Use `secretary_interest` on the current private foreground owner turn. Thanks, silence, a snooze or a question that only asks about the interest do not change it |
+| keep or dismiss an existing interest | Use `secretary_interest` on an explicit request in the current private foreground owner turn. The tool refuses ambiguous targets |
 | remind me at/on <time or event> | the requested-reminders surface (`hermes secretary reminders`) |
 | set up / tune / pause / troubleshoot proactive alerts | the onboarding and status commands (`/secretary setup`, `/secretary status`, `secretary_onboarding`) |
 | anything else that sounds like a recurring check | **never a cron job** — cron is not the secretary's API |
@@ -103,15 +103,19 @@ monitoring discovery route fall outside this journal guarantee.
 With discovery active, use `secretary_adopt_source` for eligible public URLs
 from a search result, a link found in fetched public content or a leased-source
 read. Pass the receipt issued by the plugin within the profile's trust boundary.
-A privately shared link cannot be adopted and can only be named as a source by
-the owner. Extract targets are also ineligible. Ordinary native connector reads
-can inform the current run. Source leases are for supported public URLs.
+The plugin's provenance checks cannot certify a link from the private share
+alone. The owner can still name the link as a source. Extract targets are
+ineligible. Ordinary native connector reads can inform the current run. Source
+leases are for supported public URLs.
 
-Use `secretary_review_sources` to see reviewable leases. In an owned portal run
-with discovery active, `secretary_renew_source` requires fresh dated evidence to
-renew or revive a lease. Unrenewed inferred leases lapse. Use `secretary_interest`
-for explicit foreground keeps or dismissals. It refuses changes based on thanks,
-silence, a snooze or a question that only asks about the interest.
+Use `secretary_review_sources` to see reviewable leases. Pass `next_cursor` as
+`cursor` until it is null. In an owned portal run with discovery active,
+`secretary_renew_source` requires fresh dated evidence to renew or revive a
+lease. Unrenewed inferred leases lapse. Use `secretary_interest` for explicit
+keeps or dismissals from the owner's private foreground turn. A question that
+only asks about an interest leaves a pin unchanged, as do thanks, silence and a
+snooze. An explicit keep or dismissal request can be phrased as a question. The
+tool refuses ambiguous targets.
 
 ## What this is
 

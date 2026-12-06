@@ -101,6 +101,8 @@ There is no automatic-update promise. After a Hermes upgrade:
 
 If the host source changed, re-review the patch instead of applying an old diff. Keep a known-good rollback of your own host change.
 
+After upgrading the plugin, if your installation already owns a portal job, rerun the ordinary `hermes secretary setup` command to refresh that job's prompt. `hermes secretary doctor`, `hermes secretary status` and `hermes secretary job status` do not reconcile the prompt.
+
 ## 8. Pause or remove
 
 ```bash

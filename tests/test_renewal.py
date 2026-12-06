@@ -61,8 +61,8 @@ def sources(env, monkeypatch):
             "lease_id": lease_id, "observation": observation, **kwargs,
         }))
 
-    def review_raw():
-        return handlers[tools.REVIEW_NAME]({})
+    def review_raw(**kwargs):
+        return handlers[tools.REVIEW_NAME](kwargs)
 
     def collected():
         return collect_public_and_adaptive(
@@ -72,12 +72,14 @@ def sources(env, monkeypatch):
     return SimpleNamespace(
         env=env, store=env.store, path=env.store.root / leases.LEASE_FILE, calls=env.calls,
         publication=publication, execution=env.execution, advance=advance, adopt=adopt, renew=renew,
-        review_raw=review_raw, review=lambda: json.loads(review_raw()), collected=collected,
+        review_raw=review_raw, review=lambda **kwargs: json.loads(review_raw(**kwargs)), collected=collected,
     )
 
 
 def test_review_lists_expiring_and_lapsed_leases_only(sources):
-    assert sources.review() == {"ok": True, "status": "empty", "leases": []}
+    assert sources.review() == {
+        "ok": True, "status": "empty", "leases": [], "next_cursor": None, "remaining": 0,
+    }
     assert not sources.path.exists()
     lapsed, expiring, current = sources.adopt(
         URL, "https://wind.example/tides.xml", "https://wind.example/waves.xml")
@@ -104,6 +106,77 @@ def test_review_lists_expiring_and_lapsed_leases_only(sources):
     assert current not in raw
     sources.adopt(*(f"https://wind.example/extra/{index}.xml" for index in range(9)))
     assert len(sources.review()["leases"]) == 10
+
+
+def test_review_paginates_through_every_lease_exactly_once(sources):
+    lease_ids = []
+    for batch in (range(10), range(10, 20), range(20, 25)):
+        lease_ids.extend(sources.adopt(*(f"https://wind.example/review/{index}.xml" for index in batch)))
+        sources.advance(14)
+
+    before = sources.path.read_bytes()
+    sources.calls.clear()
+    first = sources.review()
+    second = sources.review(cursor=first["next_cursor"])
+    third = sources.review(cursor=second["next_cursor"])
+    pages = [first, second, third]
+
+    assert all(page["ok"] for page in pages)
+    assert [len(page["leases"]) for page in pages] == [10, 10, 5]
+    assert [page["remaining"] for page in pages] == [15, 5, 0]
+    assert third["next_cursor"] is None
+    reviewed = [row["lease_id"] for page in pages for row in page["leases"]]
+    assert sorted(reviewed) == sorted(lease_ids)
+    assert sources.path.read_bytes() == before
+    assert sources.calls == []
+
+
+def test_review_ordering_is_stable_and_deadline_first(sources):
+    old_lapse, soon_a, soon_b, later, current = sources.adopt(
+        *(f"https://wind.example/order/{name}.xml" for name in ("old", "a", "b", "later", "current")))
+    sources.advance(3)
+    recent_lapses = sources.adopt("https://wind.example/order/recent-a.xml", "https://wind.example/order/recent-b.xml")
+    sources.advance(2)
+    expiring_first_grant, = sources.adopt("https://wind.example/order/first-grant.xml")
+    sources.advance(6)
+    for lease_id, horizon in ((soon_a, 7), (soon_b, 7), (later, 9), (current, 30)):
+        assert sources.renew(lease_id, horizon_days=horizon)["status"] == "renewed"
+    sources.advance(5)
+    earlier_first_grant, = sources.adopt("https://wind.example/order/earlier-first-grant.xml")
+    sources.advance(1)
+    newest_first_grants = sources.adopt("https://wind.example/order/fresh-a.xml", "https://wind.example/order/fresh-b.xml")
+
+    expected = [*sorted([soon_a, soon_b]), expiring_first_grant, later,
+                *sorted(recent_lapses), old_lapse, earlier_first_grant, *sorted(newest_first_grants)]
+    first = sources.review()
+    assert [row["lease_id"] for row in first["leases"]] == expected
+    assert first["next_cursor"] is None
+    assert sources.review() == first
+
+
+def test_invalid_cursor_refuses(sources):
+    sources.adopt(*(f"https://wind.example/invalid-cursor/{index}.xml" for index in range(11)))
+    cursor = sources.review()["next_cursor"]
+    tampered = ("A" if cursor[0] != "A" else "B") + cursor[1:]
+    for invalid in (None, 10, "", "unknown", "é", tampered):
+        assert sources.review(cursor=invalid) == {
+            "ok": False, "status": "invalid_cursor", "error_class": "invalid_cursor",
+        }
+    assert sources.review(cursor=cursor)["ok"]
+
+
+def test_review_continues_when_the_boundary_lease_is_renewed_and_other_leases_lapse(sources):
+    lease_ids = sorted(sources.adopt(*(f"https://wind.example/resume/{index}.xml" for index in range(11))))
+    sources.advance(11)
+    first = sources.review()
+    assert [row["lease_id"] for row in first["leases"]] == lease_ids[:10]
+    assert sources.renew(lease_ids[9])["status"] == "renewed"
+    sources.advance(3)
+    final = sources.review(cursor=first["next_cursor"])
+    row, = final["leases"]
+    assert (row["lease_id"], row["status"]) == (lease_ids[10], "lapsed")
+    assert final["next_cursor"] is None
+    assert final["remaining"] == 0
 
 
 def test_renewal_requires_a_real_read_not_a_repeated_rationale(sources):
@@ -268,6 +341,7 @@ def test_upgrade_reconciles_the_owned_portal_prompt(tmp_path, monkeypatch, with_
     assert updated["portal_prompt"]["action"] == "updated"
     new_job = next(row for row in backend.list_jobs() if row["id"] == old_job["id"])
     assert "`secretary_review_sources`" in new_job["prompt"]
+    assert "pass each `next_cursor` back as `cursor`" in new_job["prompt"]
     assert "`secretary_renew_source`" in new_job["prompt"]
     assert new_job == {**old_job, "prompt": current_prompt}
     assert set(backend.calls) == {"list"}

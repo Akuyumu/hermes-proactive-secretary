@@ -42,10 +42,14 @@ source is deleted.
 |---|---|
 | Search | `secretary_discovery_search` allows one sanitized public query per attested owned portal run. It skips the search if the context snapshot is invalid |
 | Adoption | With discovery active, `secretary_adopt_source` checks the public URL against a receipt issued by the plugin within the owning profile's trust boundary. It makes one bounded source probe before granting a lease |
-| Renewal | `secretary_review_sources` lists up to ten reviewable leases. With discovery active in an owned run, `secretary_renew_source` re-reads a listed source and requires new dated evidence to extend its lease within the run budget |
+| Renewal | `secretary_review_sources` lists reviewable leases in pages of up to ten. Pass `next_cursor` as `cursor` until it is null. With discovery active in an owned run, `secretary_renew_source` re-reads a listed source and requires new dated evidence to extend its lease within the run budget |
 | Lapse | Inferred leases stop qualifying at their deadline. Settings shows active and lapsed counts, including lapsed entries before any cleanup |
 | Revival | A reviewable lapsed source can return after a successful fresh-evidence check in an owned run with discovery active. Owner-dismissed and owner-corrected leases are excluded from revival |
-| Dismissal | `secretary_interest` uses an explicit private foreground owner request. A dismissal demotes an owner pin or lapses active inferred leases for an unpinned goal. It refuses changes based on thanks, silence, a snooze or a question that only asks about the interest |
+| Dismissal | `secretary_interest` uses an explicit private foreground owner request. A dismissal demotes an owner pin or lapses active inferred leases for an unpinned goal. The tool refuses ambiguous targets |
+
+A question that only asks about an interest leaves a pin unchanged, as do
+thanks, silence and a snooze. An explicit keep or dismissal request can be
+phrased as a question.
 
 **Journal boundary.** For `secretary_discovery_search`, the secretary's discovery
 searches are journaled before dispatch. A synced pending receipt records the
@@ -58,10 +62,11 @@ and maintenance search paths are outside the pre-dispatch journal guarantee.
 Eligible adoption provenance is a search result (`search_result`), a link found
 in fetched content (`found_in_content`), or a read of a leased source
 (`leased_read`). An extract target is ineligible even when the returned content
-links back to it. A privately shared link cannot be adopted and can only be
-named as a source by the owner. Native connector reads can contribute evidence
-to the current portal run. Recurring lease reads require a supported public URL
-and collector. Arbitrary connector resources are outside that lease coverage.
+links back to it. The plugin's provenance checks cannot certify a link from the
+private share alone. The owner can still name the link as a source. Native
+connector reads can contribute evidence to the current portal run. Recurring
+lease reads require a supported public URL and collector. Arbitrary connector
+resources are outside that lease coverage.
 
 The read-only Discovery panel shows the mode, up to five pinned interest labels
 with a remainder count, lease counts, lapsed source details and up to five
