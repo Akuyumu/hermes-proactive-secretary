@@ -397,17 +397,19 @@ def _pin_topic(store, topic, seen, *, now):
         goal = leases.owner_interest_label(topic)
     except SearchInputError as exc:
         return "invalid_label", str(exc), None
-    key = goal.casefold()
+    key = leases.canonical_interest_label(goal)
     if key in seen:
         return "duplicate", "duplicate", None
     seen.add(key)
     try:
         pins = leases.record_owner_interest(
             store, goal=goal, reference=MIGRATION_ID, judgement=_JUDGEMENT,
-            now=now, only_new=True, pin_cap=MIGRATION_PIN_CAP, stored_label=True,
+            now=now, only_new=True, pin_cap=MIGRATION_PIN_CAP,
         )
     except leases.PinLimitReached:
         return "pin_cap_reached", "pin_cap_reached", None
+    except leases.LeaseAmbiguous:
+        return "already_recorded", "already_recorded", None
     if pins:
         return "pinned", None, goal
     return "already_recorded", "already_recorded", None

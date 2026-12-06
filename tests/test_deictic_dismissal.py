@@ -41,11 +41,13 @@ def two_pins(foreground, monkeypatch):
         hook(platform="telegram", user_message="Thanks.", session_id=SESSION, turn_id="previous")
         _advance(store)
 
-    def emit_notice(goal, *, notice_id="notice-1", destination=DESTINATION, status="emitted-unconfirmed"):
+    def emit_notice(goal, *, notice_id="notice-1", destination=DESTINATION,
+                    status="emitted-unconfirmed", advance=True):
         message = f"New update about {goal} from today's feed."
         deliveries.record_emission(store, kind="portal-notice", message=message, topic=goal,
                                    notice_id=notice_id, destination=destination, status=status)
-        _advance(store)
+        if advance:
+            _advance(store)
         return message
 
     return store, pin, other_pin, prior_turn, emit_notice, event, call
@@ -65,17 +67,49 @@ def test_deictic_with_no_reference_refuses_and_leaves_both_pins(two_pins):
     assert leases.lease_state(store) == before
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_deictic_with_one_matching_notice_demotes_only_that_pin(two_pins, explicit):
+def test_deictic_with_one_matching_notice_demotes_only_that_pin(two_pins):
     store, pin, other_pin, prior_turn, emit, _, call = two_pins
-    if explicit:
-        emit(GOAL)
+    prior_turn()
+    emit(GOAL)
+    result = call(DISMISSAL, platform="telegram", interest=OTHER_GOAL)
+    assert result["lease_ids"] == [pin["id"]]
+    records = leases.lease_state(store)["leases"]
+    assert records[pin["id"]]["origin"] == "inferred"
+    assert records[other_pin["id"]] == other_pin
+
+
+@pytest.mark.parametrize("newer_notice", [False, True])
+def test_stale_notice_reference_is_refused(two_pins, newer_notice):
+    store, _, _, prior_turn, emit, _, call = two_pins
+    if newer_notice:
         prior_turn()
+        emit(GOAL)
+        emit(OTHER_GOAL, notice_id="notice-2")
     else:
-        prior_turn()
         emit(GOAL)
-    params = {"notice_reference": "notice-1"} if explicit else {}
-    result = call(DISMISSAL, platform="telegram", interest=OTHER_GOAL, **params)
+        prior_turn()
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    result = call(DISMISSAL, platform="telegram", notice_reference="notice-1")
+
+    assert result["error"] == "notice_not_in_reply_context"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_reply_context_reference_demotes_only_that_notice(two_pins, quoted):
+    store, pin, other_pin, prior_turn, emit, event, call = two_pins
+    prior_turn()
+    if quoted:
+        quote = emit(GOAL)
+        emit(OTHER_GOAL, notice_id="notice-2")
+        event.set(SimpleNamespace(reply_to_message_id="delivered-message", reply_to_text=quote, text=DISMISSAL))
+        text = f'[Replying to: "{quote}"]\n\n{DISMISSAL}'
+    else:
+        emit(OTHER_GOAL, notice_id="notice-2")
+        emit(GOAL)
+        text = DISMISSAL
+    result = call(text, platform="telegram", interest="this", notice_reference="notice-1")
     assert result["lease_ids"] == [pin["id"]]
     records = leases.lease_state(store)["leases"]
     assert records[pin["id"]]["origin"] == "inferred"
@@ -86,7 +120,7 @@ def test_deictic_with_one_matching_notice_demotes_only_that_pin(two_pins, explic
 def test_deictic_with_two_candidate_notices_refuses(two_pins, same_subject):
     store, _, _, prior_turn, emit, _, call = two_pins
     prior_turn()
-    emit(GOAL)
+    emit(GOAL, advance=False)
     emit(GOAL if same_subject else OTHER_GOAL, notice_id="notice-2")
     before = leases.lease_state(store)
     assert call(DISMISSAL, platform="telegram")["error"] == "deictic_ambiguous"
@@ -127,7 +161,7 @@ def test_unrelated_attachment_dismissal_does_not_touch_a_second_pin(two_pins, na
     else:
         text = [{"type": "text", "text": text}, {"type": "image_url", "image_url": {}}]
     result = call(text, platform="telegram", interest=OTHER_GOAL, notice_reference="notice-1")
-    assert result["error"] == "deictic_unresolved"
+    assert result["error"] == ("notice_not_in_reply_context" if native_reply else "deictic_unresolved")
     assert leases.lease_state(store) == before
 
 
@@ -171,8 +205,20 @@ def test_deictic_notice_subject_mapping_to_multiple_leases_refuses(two_pins):
     )
     emit(GOAL)
     before = leases.lease_state(store)
-    assert call(DISMISSAL, platform="telegram")["error"] == "deictic_ambiguous"
+    assert call(DISMISSAL, platform="telegram")["error"] == "interest_ambiguous"
     assert leases.lease_state(store) == before
+
+
+def test_deictic_notice_without_an_exact_topic_refuses(two_pins):
+    store, _, _, prior_turn, _, _, call = two_pins
+    prior_turn()
+    deliveries.record_emission(store, kind="alert", message=f"New update about {GOAL}.",
+                               notice_id="notice-1", destination=DESTINATION)
+    _advance(store)
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    assert call(DISMISSAL, platform="telegram", notice_reference="notice-1")["error"] == "interest_not_found"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
 
 
 @pytest.mark.parametrize("source", ["before_previous_turn", "another_destination", "queued"])

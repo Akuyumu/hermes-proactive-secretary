@@ -127,10 +127,10 @@ def _dispatch(args, ctx, *, session_id):
         try:
             original = args[field]
             topic = validate_public_topic(original, max_chars=limit)
-            canonical = leases.public_lease_text(original, private_context=private)
-            if len(original) > limit or canonical != topic:
+            validate = leases.owner_interest_label if field == "goal" else leases.public_lease_text
+            if len(original) > limit or validate(original, private_context=private) != topic:
                 return _refused(f"invalid_{field}")
-            public[field] = canonical
+            public[field] = topic
         except SearchInputError as exc:
             return _refused("private_phrase_copied" if str(exc) == "private_phrase_copied"
                             else f"invalid_{field}")

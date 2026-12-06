@@ -1,0 +1,111 @@
+"""Offline coverage for canonical interest labels across owner controls."""
+from __future__ import annotations
+
+import pytest
+
+from test_interest_tool import SESSION, _pin, foreground  # noqa: F401 - shared fixture
+
+from proactive_pilot import leases, legacy_topics
+from proactive_pilot.discovery_search import SearchInputError, prepare_query
+from secretary.secretary_conversation import make_pre_llm_hook
+
+
+def test_canonical_label_keeps_numbers_and_words():
+    canonical = leases.canonical_interest_label
+    assert canonical('  “Ａpollo　１１  News!”  ') == "apollo 11 news"
+    assert canonical("'Straße \t 9 updates'.") == "strasse 9 updates"
+    assert canonical("Apollo 11 news") != canonical("Apollo news")
+
+
+def test_stop_watching_the_right_pin_of_two_similar_labels(foreground):
+    store, ctx, _ = foreground
+    result = legacy_topics.migrate_topics(store, config={"topics": ["Apollo 11 news", "Apollo news"]})
+    assert len(result["migrated"]) == 2
+    numbered, plain = sorted(leases.lease_state(store)["leases"].values(), key=lambda row: row["goal"])
+
+    hook = make_pre_llm_hook(ctx)
+    hook(platform="cli", user_message="Stop watching Apollo 11 news.",
+         session_id=SESSION, turn_id="stop-numbered")
+
+    rows = leases.lease_state(store)["leases"]
+    assert rows[numbered["id"]]["lapse_reason"] == "owner_correction"
+    assert rows[numbered["id"]]["goal"] == "Apollo 11 news"
+    assert rows[plain["id"]] == plain
+
+
+def test_named_tool_dismissal_keeps_similar_pin(foreground):
+    store, _, call = foreground
+    numbered = _pin(store, "Apollo 11 News")
+    plain = _pin(store, "Apollo News")
+
+    result = call("I don't want to see “APOLLO １１ news!”.", interest="apollo 11 news")
+
+    assert result["lease_ids"] == [numbered["id"]]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[numbered["id"]]["origin"] == "inferred"
+    assert rows[numbered["id"]]["goal"] == "Apollo 11 News"
+    assert rows[plain["id"]] == plain
+
+
+def test_sanitised_only_target_refuses_in_tool_and_conversation(foreground):
+    store, ctx, call = foreground
+    _pin(store, "Apollo news")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    text = "I don't want to see Apollo 11 news."
+    assert call(text, interest="Apollo news")["error"] == "interest_not_found"
+    assert call(text, interest="Apollo 11 news", turn_id="exact")["error"] == "interest_not_found"
+    hook = make_pre_llm_hook(ctx)
+    result = hook(platform="cli", user_message="Stop watching Apollo 11 news.",
+                  session_id=SESSION, turn_id="stop")
+    assert "interest_not_found" in result["context"]
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+
+
+def test_migrated_single_word_label_is_manageable_and_not_searchable(foreground):
+    store, _, call = foreground
+    result = legacy_topics.migrate_topics(store, config={"topics": ["Astronomy"]})
+    assert len(result["migrated"]) == 1
+    pin, = leases.lease_state(store)["leases"].values()
+    selection = leases.LeaseSelection(store, store.clock.now())
+    assert pin["goal"] == "Astronomy"
+    assert selection.goal_status("astronomy") is True
+    assert selection.pinned_interests == []
+    with pytest.raises(SearchInputError, match="too_few_public_words"):
+        prepare_query(pin["goal"], purpose="approved_interest")
+
+    result = call("I don't want to see astronomy.", interest="Astronomy")
+    assert result["lease_ids"] == [pin["id"]]
+    assert leases.lease_state(store)["leases"][pin["id"]]["origin"] == "inferred"
+    result = call("Can you watch astronomy again?", action="keep", interest="Astronomy", turn_id="keep")
+    assert result["lease_ids"] == [pin["id"]]
+    restored = leases.lease_state(store)["leases"][pin["id"]]
+    assert (restored["origin"], restored["goal"]) == ("owner", "Astronomy")
+
+
+def test_ambiguous_target_refuses_and_mutates_nothing(foreground):
+    store, ctx, call = foreground
+    pin = _pin(store, "Apollo 11 news")
+    data = store.load(leases.LEASE_FILE, {}, strict=True)
+    duplicate = {**pin, "id": "lease_old", "goal": "“Apollo 11 News”."}
+    data["leases"][duplicate["id"]] = duplicate
+    store.save(leases.LEASE_FILE, data)
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    assert call("I don't want to see Apollo 11 news.", interest=pin["goal"])["error"] == "interest_ambiguous"
+    assert call("Can you watch Apollo 11 news again?", action="keep", interest=pin["goal"],
+                turn_id="keep")["error"] == "interest_ambiguous"
+    hook = make_pre_llm_hook(ctx)
+    result = hook(platform="cli", user_message="Stop watching Apollo 11 news.",
+                  session_id=SESSION, turn_id="stop")
+    assert "interest_ambiguous" in result["context"]
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+
+
+def test_import_deduplicates_canonical_labels(foreground):
+    store, _, _ = foreground
+    result = legacy_topics.migrate_topics(
+        store, config={"topics": ["Apollo 11 News", "“APOLLO １１ news!”.", "Apollo News"]})
+    assert [entry["topic"] for entry in result["migrated"]] == ["Apollo 11 News", "Apollo News"]
+    assert [entry["reason"] for entry in result["skipped"]] == ["duplicate"]
+    assert leases.lease_state(store)["pinned"] == 2

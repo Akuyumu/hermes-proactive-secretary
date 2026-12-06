@@ -349,9 +349,43 @@ def test_crash_between_write_and_fsync_leaves_previous_revision_readable(store, 
     assert events == ["file", "directory"]
 
 
+def test_lease_goal_comparison_preserves_numbers_and_display_casing(store):
+    goal = "Apollo 11 News"
+    record = leases.upsert_lease(store, **_request(store, goal=goal))
+    actual = leases.LeaseSelection(store, store.clock.now())
+    assert record["goal"] == goal
+    assert actual.goal_status("“apollo  １１ news!”") is True
+    assert actual.goal_status("Apollo news") is None
+    _advance(store, 1)
+    renewed = leases.upsert_lease(
+        store, **_request(store, "renew", goal="apollo 11 news.", ref="observation-2"))
+    assert renewed["id"] == record["id"]
+    assert renewed["goal"] == goal
+
+
+def test_canonical_owner_keep_reuses_legacy_pin_id(store):
+    pin = _pin(store)
+    data = json.loads(_path(store).read_text())
+    data["leases"].pop(pin["id"])
+    data["leases"]["lease_old"] = {**pin, "id": "lease_old", "goal": "“Coastal Wind Forecasts”."}
+    data["observations"]["lease_old"] = data["observations"].pop(pin["id"])
+    store.save(leases.LEASE_FILE, data)
+
+    kept, = leases.record_owner_interest(store, goal=GOAL, reference="owner:keep", require_existing=True)
+
+    assert kept["id"] == "lease_old"
+    assert kept["goal"] == "“Coastal Wind Forecasts”."
+    assert set(leases.lease_state(store)["leases"]) == {kept["id"]}
+
+
 def test_stored_goal_contains_no_private_identifiers(store):
+    with pytest.raises(ValueError, match="not_public_text"):
+        leases.upsert_lease(store, **_request(
+            store, goal="coastal wind forecasts a@example.test 1234567 42 https://private.test/path",
+        ))
+    assert not _path(store).exists()
     record = leases.upsert_lease(store, **_request(
-        store, goal="coastal wind forecasts a@example.test 1234567 42 https://private.test/path",
+        store,
         judgement="published forecast b@example.test https://private.test/reason +65 8123 4567",
     ))
     assert record["goal"] == GOAL

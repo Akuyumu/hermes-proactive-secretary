@@ -119,10 +119,22 @@ def test_dismissal_of_unknown_interest_does_not_create_one(foreground):
     _pin(store)
     before = leases.lease_state(store)
     assert call("I don't want to see sour candy.", interest="sour candy")["error"] == "interest_not_found"
-    assert call("Watch sour candy again?", action="keep", interest="sour candy",
+    assert call("Can you watch sour candy again?", action="keep", interest="sour candy",
                 turn_id="unknown-keep")["error"] == "interest_not_found"
     assert call("Don't show me this.", interest="  ", turn_id="empty-interest")["error"] == "invalid_interest"
     assert leases.lease_state(store) == before
+
+
+def test_keep_request_phrased_as_a_question_is_refused(foreground):
+    store, _, call = foreground
+    pin = _pin(store, "coastal wind")
+    leases.demote_pin(store, goal=pin["goal"], reference="owner:dismiss")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    result = call("I'm interested in coastal wind?", action="keep", interest="coastal wind")
+
+    assert result["error"] == "no_owner_keep_request"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
 
 
 def test_dismissal_lapses_an_inferred_interest_and_accepts_a_named_replacement(foreground):

@@ -425,13 +425,15 @@ def delivery_continuity_context(
 
 
 def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is_shared: bool,
-                         parent_session_id: str, session_id: str, turn_id: str) -> None:
+                         parent_session_id: str, session_id: str, turn_id: str) -> str | None:
+    from .secretary_interest_tool import is_deictic_interest, is_interest_question
+
     if parent_session_id or not isinstance(user_message, (str, list)):
         return
     if not eligible_human_turn(platform, user_message, chat_type=chat_type, is_shared=is_shared):
         return
     text = _text(user_message).strip()
-    if len(text) > 800 or text.endswith("?") or len(text.splitlines()) != 1:
+    if len(text) > 800 or is_interest_question(text) or len(text.splitlines()) != 1:
         return
     text = " ".join(text.split())
     text = re.sub(r"^please\s+", "", text.rstrip(".!"), flags=re.IGNORECASE)
@@ -476,54 +478,46 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
     from proactive_pilot.clock import Clock
     from proactive_pilot.contextsnapshot import context_texts, load_context_snapshot
     from proactive_pilot.leases import (
-        lease_state, owner_interest_label, public_lease_text, record_owner_interest,
+        LeaseAmbiguous, LeaseNotFound, canonical_interest_label, owner_interest_label, record_owner_interest,
     )
     from proactive_pilot.state import StateStore
     from proactive_pilot.watchstore import validate_public_topic
-    from .secretary_interest_tool import is_deictic_interest
 
     store = StateStore(paths.state_dir(), Clock())
     now = store.clock.now()
-    private_context = context_texts(load_context_snapshot(store, now))
 
-    def public_goal(phrase: str) -> str:
-        goal = public_lease_text(phrase.strip(" \"'“”‘’"), private_context=private_context)
-        if is_deictic_interest(goal) or re.search(r"[.!?;](?:\s|$)", goal):
+    def new_goal(phrase: str) -> str:
+        private_context = context_texts(load_context_snapshot(store, now))
+        goal = owner_interest_label(phrase, private_context=private_context)
+        key = canonical_interest_label(goal)
+        if is_deictic_interest(goal) or re.search(r"[.!?;](?:\s|$)", key):
             raise ValueError("expected one public topic")
-        return validate_public_topic(goal)
+        validate_public_topic(key)
+        return goal
 
-    prior_goal = correction["old"] if correction else (withdrawal or pin)["goal"]
+    goal = correction["old"] if correction else (withdrawal or pin)["goal"]
     if withdrawal:
-        prior_goal = re.sub(r"\s+anymore$", "", prior_goal, flags=re.IGNORECASE)
-    stored_label = False
-    try:
-        goal = public_goal(prior_goal)
-    except ValueError:
-        if not (correction or withdrawal):
-            return
-        try:
-            goal = owner_interest_label(prior_goal.strip(" \"'“”‘’"))
-        except ValueError:
-            return
-        if is_deictic_interest(goal) or not any(
-            row["origin"] == "owner" and row["status"] == "active" and row["goal"].casefold() == goal.casefold()
-            for row in lease_state(store, now=now)["leases"].values()
-        ):
-            return
-        stored_label = True
+        goal = re.sub(r"\s+anymore$", "", goal, flags=re.IGNORECASE)
+    if is_deictic_interest(goal):
+        return
+    withdraw = bool(correction or withdrawal)
     replacement = None
-    if correction:
-        try:
-            replacement = public_goal(correction["new"])
-        except ValueError:
-            return
-        if replacement.casefold() == goal.casefold():
-            return
+    try:
+        if correction:
+            replacement = new_goal(correction["new"])
+            if canonical_interest_label(replacement) == canonical_interest_label(goal):
+                return
+        elif not withdraw:
+            goal = new_goal(goal)
+    except ValueError:
+        return
     turn_key = turn_id or f"{now.isoformat()}|{text}"
     reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
-    record_owner_interest(store, goal=goal, reference=reference, now=now,
-                          withdraw=bool(correction or withdrawal), replacement=replacement,
-                          stored_label=stored_label)
+    try:
+        record_owner_interest(store, goal=goal, reference=reference, now=now,
+                              withdraw=withdraw, require_existing=withdraw, replacement=replacement)
+    except (LeaseAmbiguous, LeaseNotFound) as exc:
+        return str(exc)
 
 
 def _previous_human_turn_at(history: Any) -> float | None:
@@ -550,14 +544,16 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
         chat_type = str(kwargs.get("chat_type") or "")
         is_shared = bool(kwargs.get("is_shared", False))
         is_first_turn = bool(kwargs.get("is_first_turn", False))
+        interest_refusal = None
         try:
-            _owner_interest_turn(
+            interest_refusal = _owner_interest_turn(
                 platform, user_message, chat_type=chat_type, is_shared=is_shared,
                 parent_session_id=str(kwargs.get("parent_session_id") or ""),
                 session_id=session_id, turn_id=str(kwargs.get("turn_id") or ""),
             )
         except Exception as exc:  # noqa: BLE001 - keep the existing conversation flow
             _LOG.error("Could not record owner interest (%s)", type(exc).__name__)
+        interest_guidance = f"Interest change refused ({interest_refusal})." if interest_refusal else None
         # Always remember an eligible human turn, even when relevance or
         # onboarding context has higher display priority. Consent checks read
         # this trusted turn; they never rely on model reply metadata.
@@ -576,7 +572,7 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
         if pending is not None:
             # An actual pending onboarding continuation keeps display priority
             # and may defer the optional hint; its safety lines are unchanged.
-            return {"context": pending}
+            return {"context": _append_guidance(pending, interest_guidance)}
         try:
             from .secretary_context_refresh import refresh_guidance
             guidance = refresh_guidance(
@@ -586,6 +582,8 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
                 chat_type=chat_type, is_shared=is_shared)
         except Exception:  # noqa: BLE001 - optional guidance never breaks a turn
             guidance = None
+        if interest_guidance:
+            guidance = _append_guidance(guidance or "", interest_guidance)
         relevant, newest_has_said = _relevance_context(
             ctx, user_message=user_message, platform=platform,
             chat_type=chat_type, is_shared=is_shared)

@@ -10,11 +10,13 @@ import stat
 from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from unicodedata import category
+from unicodedata import category, normalize
 from uuid import uuid4
 
 from .discovery import canonical_source_url
-from .discovery_search import SearchInputError, _IDENTIFIER_RE, _WORD_RE, _public_text, prepare_query
+from .discovery_search import (
+    SearchInputError, _IDENTIFIER_RE, _WORD_RE, _four_word_phrases, _public_text, prepare_query,
+)
 from .publicfeeds import URLRejected, validate_public_url
 from .state import CorruptStateError
 
@@ -42,6 +44,10 @@ class LeaseConflict(LeaseError):
 
 class LeaseNotFound(LeaseError):
     """No lease matches the named interest."""
+
+
+class LeaseAmbiguous(LeaseError):
+    """More than one lease matches the named interest."""
 
 
 class LeaseNotReviewable(LeaseError):
@@ -183,24 +189,68 @@ def public_lease_text(text, *, private_context=None, min_words=2):
     return _public_text(without_numbers, private_context=private_context, min_words=min_words)
 
 
-def owner_interest_label(raw: str) -> str:
+def canonical_interest_label(text: str) -> str:
+    """Return the comparison key for an interest label."""
+    label = " ".join(normalize("NFKC", text).split())
+    label = label.lstrip(" \"'“”‘’„‟‚‛«»‹›「」『』")
+    while label and (label[-1] == " " or category(label[-1]).startswith("P")):
+        label = label[:-1]
+    return label.casefold()
+
+
+def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> str:
     """Validate a stored interest label without applying outbound query rules."""
     if not isinstance(raw, str):
         raise SearchInputError("invalid_text")
-    if len(raw) > 120:
+    if len(raw) > max_chars:
         raise SearchInputError("text_too_long")
     if any(category(char) in {"Cc", "Cf", "Cs"} for char in raw):
         raise SearchInputError("control_character")
-    if _IDENTIFIER_RE.search(raw) or re.search(r"\b(?:https?|ftp|file|data|mailto|tel):", raw, re.I):
+    normalized = normalize("NFKC", raw)
+    if _IDENTIFIER_RE.search(normalized) or re.search(r"\b(?:https?|ftp|file|data|mailto|tel):", normalized, re.I):
         raise SearchInputError("not_public_text")
-    if not _WORD_RE.search(raw):
+    if not _WORD_RE.search(normalized):
         raise SearchInputError("too_few_public_words")
+    phrases = _four_word_phrases(normalized)
+    if phrases and any(
+        phrases & _four_word_phrases(normalize("NFKC", entry)) for entry in private_context or ()
+    ):
+        raise SearchInputError("private_phrase_copied")
     return " ".join(raw.split())
 
 
 def _identity(goal, source):
-    payload = json.dumps([goal.casefold(), source["kind"], source["url"]])
+    payload = json.dumps([canonical_interest_label(goal), source["kind"], source["url"]])
     return "lease_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
+def _matching_leases(records, goal):
+    key = canonical_interest_label(goal)
+    return [row for row in records if canonical_interest_label(row["goal"]) == key]
+
+
+def resolve_interest_label(records, goal):
+    """Resolve exactly one lease for the named label."""
+    matches = _matching_leases(records, goal)
+    if not matches:
+        raise LeaseNotFound("interest_not_found")
+    if len(matches) > 1:
+        raise LeaseAmbiguous("interest_ambiguous")
+    return matches[0]
+
+
+def _source_lease(data, goal, source):
+    # Existing rows can have IDs made from pre-canonical labels.
+    try:
+        return resolve_interest_label((row for row in data["leases"].values()
+                                       if row["source"] == source), goal)
+    except LeaseNotFound:
+        return None
+
+
+def _withdrawal_keys(data, goal):
+    key = canonical_interest_label(goal)
+    return [saved for saved in data["withdrawals"] if canonical_interest_label(saved) == key]
 
 
 def _source(value):
@@ -293,9 +343,8 @@ def source_reviewable(record, now) -> bool:
 
 
 def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now,
-                pin=False):
-    lease_id = _identity(goal, source)
-    prior = data["leases"].get(lease_id)
+                prior, pin=False):
+    lease_id = prior["id"] if prior else _identity(goal, source)
     if action == "lapse":
         if prior is None:
             raise LeaseError("lease does not exist")
@@ -306,7 +355,7 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
         return {**prior, "status": "lapsed", "judgement": judgement, "lapse_reason": judgement}
     if action not in {"grant", "renew", "revive"}:
         raise LeaseError("unknown lease action")
-    if goal.casefold() in data["withdrawals"]:
+    if _withdrawal_keys(data, goal):
         raise OwnerCorrection("owner_correction")
     evidence = _evidence(evidence, now)
     authority = _authority(authority)
@@ -388,10 +437,9 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
     now = _now(store, now)
     with _writer(store) as (directory, data):
         _check_revision(data, revision)
-        goal = public_lease_text(goal, private_context=private_context)
+        goal = owner_interest_label(goal, private_context=private_context, max_chars=400)
         source = _source(source)
-        lease_id = _identity(goal, source)
-        prior = data["leases"].get(lease_id)
+        prior = _source_lease(data, goal, source)
         if adoption_run is not None:
             adoption_run = _token(adoption_run)
             if action not in {"grant", "revive"} or not source["url"] or authority != ADOPTION_AUTHORITY:
@@ -404,15 +452,15 @@ def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_da
         if renewal_run is not None:
             renewal_run = _token(renewal_run)
             if prior is None:
-                raise LeaseNotFound(lease_id)
+                raise LeaseNotFound(_identity(goal, source))
             if action not in {"renew", "revive"} or not source_reviewable(prior, now):
-                raise LeaseNotReviewable(lease_id)
+                raise LeaseNotReviewable(prior["id"])
             used = _renewals_in_run(data, renewal_run)
             if used >= MAX_INFERRED_RENEWALS:
-                raise RenewalBudgetExhausted([lease_id])
+                raise RenewalBudgetExhausted([prior["id"]])
         record = _transition(
             data, action=action, goal=goal, source=source, evidence=evidence,
-            authority=authority, horizon_days=horizon_days, now=now,
+            authority=authority, horizon_days=horizon_days, now=now, prior=prior,
             judgement=public_lease_text(judgement, private_context=private_context, min_words=1),
         )
         if record is prior and renewal_run is not None:
@@ -438,23 +486,22 @@ def renew_for_wake(store, requests, *, revision=None, now=None, private_context=
         _check_revision(data, revision)
         candidates = []
         for request in requests:
-            goal = public_lease_text(request["goal"], private_context=private_context)
+            goal = owner_interest_label(request["goal"], private_context=private_context, max_chars=400)
             source = _source(request["source"])
-            lease_id = _identity(goal, source)
-            prior = data["leases"].get(lease_id)
+            prior = _source_lease(data, goal, source)
             if prior is None or request["action"] not in {"renew", "revive"}:
                 raise LeaseError("a wake requires renew or revive for an existing lease")
             deadline = _timestamp(prior["deadline"])
             urgent = (prior["origin"] == "inferred" and _active(prior, now)
                       and deadline <= now + EXPIRY_RESERVATION)
-            candidates.append((not urgent, deadline if urgent else now, goal, source, request))
+            candidates.append((not urgent, deadline if urgent else now, prior["id"], goal, source, request))
         candidates.sort(key=lambda candidate: candidate[:2])
         changed, deferred = [], []
         inferred_renewals = 0
-        for _, _, goal, source, request in candidates:
-            prior = data["leases"][_identity(goal, source)]
+        for _, _, lease_id, goal, source, request in candidates:
+            prior = data["leases"][lease_id]
             record = _transition(
-                data, action=request["action"], goal=goal, source=source, now=now,
+                data, action=request["action"], goal=goal, source=source, now=now, prior=prior,
                 evidence=request["evidence"], authority=request["authority"],
                 horizon_days=request["horizon_days"], judgement=public_lease_text(
                     request.get("judgement", "source observation"), private_context=private_context),
@@ -554,7 +601,7 @@ class LeaseSelection:
         self._pin_lapses: dict[str, str] = {}
         records = lease_state(store, now=now)["leases"] if store is not None else {}
         for record in records.values():
-            goal = record["goal"].casefold()
+            goal = canonical_interest_label(record["goal"])
             active = record["status"] == "active"
             self.goals[goal] = self.goals.get(goal, False) or active
             url = record["source"]["url"]
@@ -576,15 +623,7 @@ class LeaseSelection:
                 lapses[key] = record["lapse_reason"]
 
     def goal_key(self, topic) -> str:
-        if self.goals:
-            key = " ".join(topic.split()).casefold() if isinstance(topic, str) else ""
-            if key in self.goals:
-                return key
-            try:
-                return public_lease_text(topic).casefold()
-            except SearchInputError:
-                pass
-        return ""
+        return canonical_interest_label(topic) if isinstance(topic, str) else ""
 
     def goal_status(self, topic) -> bool | None:
         goal = self.goal_key(topic)
@@ -596,14 +635,14 @@ class LeaseSelection:
         status = self.urls.get(record.get("url"))
         if status is not None:
             return status
-        return self.pins.get(record.get("lease_goal"))
+        return self.pins.get(self.goal_key(record.get("lease_goal")))
 
     def source_lapse_reason(self, record: dict) -> str:
         if self.source_status(record) is not False:
             return ""
         if record.get("url") in self.urls:
             return self._url_lapses[record["url"]]
-        return self._pin_lapses[record["lease_goal"]]
+        return self._pin_lapses[self.goal_key(record["lease_goal"])]
 
     def source_eligible(self, record: dict) -> bool:
         active = self.urls.get(record.get("url"))
@@ -634,17 +673,13 @@ class LeaseSelection:
         return selected
 
 
-def _matching_leases(data, goal):
-    return [row for row in data["leases"].values() if row["goal"].casefold() == goal.casefold()]
-
-
 def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner statement",
               only_new=False, pin_cap=None):
-    prior = data["leases"].get(_identity(goal, _OWNER_SOURCE))
-    withdrawn_at = data["withdrawals"].get(goal.casefold())
-    if only_new and (prior is not None or withdrawn_at is not None):
+    prior = _source_lease(data, goal, _OWNER_SOURCE)
+    withdrawals = _withdrawal_keys(data, goal)
+    if only_new and (prior is not None or withdrawals):
         return None
-    if withdrawn_at is not None and _timestamp(withdrawn_at) > now:
+    if any(_timestamp(data["withdrawals"][key]) > now for key in withdrawals):
         return None
     active = prior is not None and _active(prior, now)
     if active and prior["origin"] == "owner" and (
@@ -655,12 +690,13 @@ def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner sta
                      for row in data["leases"].values())
         if pinned >= pin_cap:
             raise PinLimitReached("active owner pin cap reached")
-    data["withdrawals"].pop(goal.casefold(), None)
+    for key in withdrawals:
+        del data["withdrawals"][key]
     record = _transition(
         data, action="renew" if active else "revive" if prior else "grant",
         goal=goal, source=_OWNER_SOURCE, authority={"class": "owner", "reference": reference},
         evidence={"ref": reference, "at": now}, horizon_days=_PIN_HORIZON,
-        judgement=judgement, now=now, pin=True,
+        judgement=judgement, now=now, prior=prior, pin=True,
     )
     if record is not prior:
         _record(data, record)
@@ -676,49 +712,45 @@ def _demoted_pin(record, *, reference, now):
 def demote_pin(store, *, goal, reference, now=None) -> dict:
     """Give an owner pin an inferred deadline while preserving its history."""
     now = _now(store, now)
-    pin_id = _identity(public_lease_text(goal), _OWNER_SOURCE)
     reference = _token(reference)
     with _writer(store) as (directory, data):
-        prior = data["leases"].get(pin_id)
+        prior = _source_lease(data, goal, _OWNER_SOURCE)
         if prior and prior.get("demoted_by") == reference:
             return prior
         if not prior or prior["origin"] != "owner" or not _active(prior, now):
             raise LeaseNotFound("no matching active pin")
         record = _demoted_pin(prior, reference=reference, now=now)
-        data["leases"][pin_id] = record
+        data["leases"][record["id"]] = record
         _commit(directory, data, [record])
         return record
 
 
 def dismiss_interest(store, *, goal, reference, replacement=None, now=None, revision=None) -> list[dict]:
-    """Demote the named pin or lapse the inferred leases for an unpinned goal."""
+    """Demote a named pin or lapse a named inferred lease."""
     now = _now(store, now)
-    goal = public_lease_text(goal)
     reference = _token(reference)
     if replacement is not None:
-        replacement = public_lease_text(replacement)
-        if replacement.casefold() == goal.casefold():
+        replacement = owner_interest_label(replacement)
+        if canonical_interest_label(replacement) == canonical_interest_label(goal):
             raise LeaseError("replacement must name a different goal")
     with _writer(store) as (directory, data):
         _check_revision(data, revision)
-        matches = _matching_leases(data, goal)
-        if not matches:
-            raise LeaseNotFound("no matching lease")
-        if any(reference in (row.get("demoted_by"), row.get("dismissed_by")) for row in matches):
+        target = resolve_interest_label(data["leases"].values(), goal)
+        if reference in (target.get("demoted_by"), target.get("dismissed_by")):
             return []
-        pin = next((row for row in matches if row["origin"] == "owner" and _active(row, now)), None)
-        if pin:
-            changed = [_demoted_pin(pin, reference=reference, now=now)]
-        else:
-            changed = [{**row, "status": "lapsed", "dismissed_by": reference} for row in matches
-                       if row["origin"] == "inferred" and row["status"] == "active"]
+        changed = []
+        if target["status"] == "active":
+            if target["origin"] == "owner":
+                changed.append(_demoted_pin(target, reference=reference, now=now))
+            else:
+                changed.append({**target, "status": "lapsed", "dismissed_by": reference})
         for record in changed:
             data["leases"][record["id"]] = record
         if replacement is not None:
             record = _pin_goal(data, goal=replacement, reference=reference, now=now)
             if record is not None:
                 changed.append(record)
-            replacement_pin = data["leases"].get(_identity(replacement, _OWNER_SOURCE))
+            replacement_pin = _source_lease(data, replacement, _OWNER_SOURCE)
             if (not replacement_pin or replacement_pin["origin"] != "owner"
                     or not _active(replacement_pin, now)):
                 raise LeaseError("replacement could not be pinned")
@@ -728,34 +760,36 @@ def dismiss_interest(store, *, goal, reference, replacement=None, now=None, revi
 
 def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,
                           now=None, require_existing=False, judgement="owner statement",
-                          only_new=False, pin_cap=None, stored_label=False) -> list[dict]:
+                          only_new=False, pin_cap=None) -> list[dict]:
     """Apply an explicit owner statement or correction to its named goal.
 
     A correction blocks the old goal and can pin its explicitly named
     replacement in the same durable write. A keep request requires an existing
     interest and refreshes its owner reference. Imports can pass `only_new`
-    to preserve existing pin history, `pin_cap` to limit active pins, and
-    `stored_label` to validate a goal as a label.
+    to preserve existing pin history and `pin_cap` to limit active pins.
     """
     now = _now(store, now)
-    goal = owner_interest_label(goal) if stored_label else public_lease_text(goal)
     reference = _token(reference)
     judgement = public_lease_text(judgement)
     if replacement is not None:
-        replacement = public_lease_text(replacement)
-        if not withdraw or replacement.casefold() == goal.casefold():
+        replacement = owner_interest_label(replacement)
+        if not withdraw or canonical_interest_label(replacement) == canonical_interest_label(goal):
             raise LeaseError("replacement must name a different goal")
     with _writer(store) as (directory, data):
-        if require_existing and not _matching_leases(data, goal):
-            raise LeaseNotFound("no matching lease")
+        if require_existing:
+            # A named owner correction targets the pin and carries over to its linked sources.
+            if not (withdraw and _source_lease(data, goal, _OWNER_SOURCE)):
+                target = resolve_interest_label(data["leases"].values(), goal)
+                goal = target["goal"]
+        elif not withdraw:
+            goal = owner_interest_label(goal)
         changed = []
         superseded = []
         if withdraw:
-            key = goal.casefold()
-            matches = _matching_leases(data, goal)
-            if not matches or key in data["withdrawals"]:
+            matches = _matching_leases(data["leases"].values(), goal)
+            if not matches or _withdrawal_keys(data, goal):
                 return []
-            data["withdrawals"][key] = now.isoformat()
+            data["withdrawals"][canonical_interest_label(goal)] = now.isoformat()
             for record in matches:
                 record.update(status="lapsed", lapse_reason="owner_correction")
                 if record["origin"] == "owner":
@@ -764,17 +798,16 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
             goal = replacement
         if goal is not None:
             record = _pin_goal(data, goal=goal, reference=reference, now=now,
-                               refresh=require_existing, judgement=judgement,
+                               refresh=require_existing and not withdraw, judgement=judgement,
                                only_new=only_new, pin_cap=pin_cap)
             if record is not None:
                 changed.append(record)
-            pin_id = _identity(goal, _OWNER_SOURCE)
-            replacement_pin = data["leases"].get(pin_id)
             if replacement is not None:
+                replacement_pin = _source_lease(data, goal, _OWNER_SOURCE)
                 if (not replacement_pin or replacement_pin["origin"] != "owner"
                         or not _active(replacement_pin, now)):
                     return []
                 for record in superseded:
-                    record["superseded_by"] = pin_id
+                    record["superseded_by"] = replacement_pin["id"]
         _commit(directory, data, changed)
         return changed

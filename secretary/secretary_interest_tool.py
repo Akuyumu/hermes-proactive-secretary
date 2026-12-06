@@ -23,8 +23,7 @@ TOOL_DESCRIPTION = (
     "If the owner asks for it again, use keep. The tool refuses changes based on acknowledgement, "
     "thanks, silence, a snooze, or a question that only asks about the interest. "
     "For 'I don't wanna see this', "
-    "pass 'this' as the interest and use a known notice_reference if available. "
-    "The reply or delivery record must identify one interest."
+    "pass 'this' as the interest. A notice_reference can only narrow the notices in the owner's reply context."
 )
 _MAX_INTEREST = 120
 _MAX_REFERENCE = 200
@@ -37,7 +36,7 @@ TOOL_SCHEMA = {
         "replacement": {"type": "string", "minLength": 1, "maxLength": _MAX_INTEREST,
                         "description": "A different interest the owner explicitly asks for instead."},
         "notice_reference": {"type": "string", "minLength": 1, "maxLength": _MAX_REFERENCE,
-                             "description": "An existing emitted notice reference for a deictic interest."},
+                             "description": "A reference to an emitted notice in the owner's reply context."},
     },
     "required": ["action", "interest"],
     "additionalProperties": False,
@@ -45,24 +44,25 @@ TOOL_SCHEMA = {
 TOOL_FUNCTION_SCHEMA = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_SCHEMA}
 
 _DISMISS = re.compile(
-    r"(?:i (?:don't|do not|no longer|never) (?:want to|wanna) (?:see|hear about|get|receive) "
-    r"|i (?:don't|do not|no longer) want "
+    r"(?:i (?:don['’]t|do not|no longer|never) (?:want to|wanna) (?:see|hear about|get|receive) "
+    r"|i (?:don['’]t|do not|no longer) want "
     r"|(?:(?P<request>(?:can|could|would|will) you) )?(?:please )?"
-    r"(?:don't|do not|stop) (?:show(?:ing)?|send(?:ing)?) me "
-    r"|i(?:'m| am) (?:not|no longer) interested in |no more (?:of |updates (?:about|on) ))"
+    r"(?:don['’]t|do not|stop) (?:show(?:ing)?|send(?:ing)?) me "
+    r"|i(?:['’]m| am) (?:not|no longer) interested in |no more (?:of |updates (?:about|on) ))"
     r"(?:any more (?:of )?|(?:updates|alerts) (?:about|on) )?"
-    r"(?P<goal>.+?)(?: (?:anymore|again))?",
+    r"(?P<goal>.+?)(?: (?:anymore|again))?", re.IGNORECASE,
 )
 _KEEP = re.compile(
-    r"(?:(?:(?:can|could|would|will) you )?(?:please )?"
+    r"(?:(?:(?P<request>(?:can|could|would|will) you) )?(?:please )?"
     r"(?:look out for|watch|follow|track|keep an eye on|show me|send me updates (?:about|on)) "
     r"|i (?:want to|wanna|would like to) (?:see|hear about|get) "
-    r"|i(?:'m| am) (?:still )?interested in )(?P<goal>.+?)(?: again)?(?:,? please)?",
+    r"|i(?:['’]m| am) (?:still )?interested in )(?P<goal>.+?)(?: again)?(?:,? please)?", re.IGNORECASE,
 )
-_REPLACEMENT = re.compile(r"(?:[,;.!] ?| (?:and|but) )(?P<request>[^,;.!?]+) instead$")
-_COURTESY = re.compile(r"^(?:thanks|thank you|ok(?:ay)?),? (?:but )?")
+_REPLACEMENT = re.compile(r"(?:[,;.!] ?| (?:and|but) )(?P<request>[^,;.!?]+) instead$", re.IGNORECASE)
+_COURTESY = re.compile(r"^(?:thanks|thank you|ok(?:ay)?),? (?:but )?", re.IGNORECASE)
 _TEMPORARY = re.compile(r"\b(?:for now|for the moment|right now|today|tomorrow|until .+|"
-                        r"this (?:week|month)|for (?:a|an|\d+) (?:hours?|days?|weeks?))$")
+                        r"this (?:week|month)|for (?:a|an|\d+) (?:hours?|days?|weeks?))$", re.IGNORECASE)
+_QUESTION = re.compile(r"[?？][.!?。！？]*$")
 _DEICTIC = re.compile(
     r"it|(?:this|that|these|those)(?: (?:one|ones|thing|things|stuff|notice|notices|"
     r"message|messages|update|updates|alert|alerts))?|the (?:one|ones|thing|things)(?: you sent)?"
@@ -70,7 +70,14 @@ _DEICTIC = re.compile(
 
 
 def is_deictic_interest(text: str) -> bool:
-    return _DEICTIC.fullmatch(" ".join(text.casefold().strip(" \"'“”‘’").split())) is not None
+    _ensure_src()
+    from proactive_pilot.leases import canonical_interest_label
+
+    return _DEICTIC.fullmatch(canonical_interest_label(text)) is not None
+
+
+def is_interest_question(text: str) -> bool:
+    return _QUESTION.search(text.rstrip()) is not None
 
 
 def _owner_turn(ctx, session_id, turn_id):
@@ -106,7 +113,7 @@ def _owner_turn(ctx, session_id, turn_id):
             thread = bound("HERMES_SESSION_THREAD_ID")
             turn["notice_destination"] = f"{platform}:{chat_id}" + (f":{thread}" if thread else "")
     # Hermes exposes the native MessageEvent to the bound turn. Older hosts
-    # without this context can still use an explicit ledger reference or recency.
+    # without this context can still use recency.
     event_var = getattr(session_context, "_SESSION_TURN_EVENT", None)
     event = event_var.get() if event_var is not None else None
     if event is not None:
@@ -135,7 +142,7 @@ def _reply_body(text: str) -> str:
 
 
 def _resolve_notice(ctx, store, turn, reference, lease_rows, now):
-    from proactive_pilot import alertrefs, deliveries
+    from proactive_pilot import alertrefs, deliveries, leases
 
     if turn.get("has_attachment") or (reference is not None and (
             not isinstance(reference, str) or not reference or len(reference) > _MAX_REFERENCE)):
@@ -146,49 +153,43 @@ def _resolve_notice(ctx, store, turn, reference, lease_rows, now):
     if not destination:
         raise _DeicticRefusal("deictic_unresolved")
 
-    # Alert refs shown in conversation point to the same emission by signature.
-    aliases = {row["signature"] for row in alertrefs.recent_alert_refs(
-        getattr(ctx, "state", None), ref=reference) if reference and row.get("signature")}
     previous_at = turn.get("previous_at")
     reply = _reply_body(turn.get("reply_quote", ""))
-    candidates = []
+    emissions = []
     for row in deliveries.recent(store, limit=deliveries.MAX_ROWS):
         if (destination not in {target.strip() for target in row.get("destination", "").split(",")}
                 or row.get("status") != "emitted-unconfirmed"):
             continue
         at = datetime.fromisoformat(row["at"])
-        if at > now or at.timestamp() > turn["at"]:
+        if at > now or at.timestamp() >= turn["at"]:
             continue
-        if "reply_quote" in turn and not (
-                reply and len(row["message"]) < deliveries.MAX_MESSAGE_CHARS
-                and reply == _reply_body(row["message"])):
-            continue
-        if reference is not None:
-            if reference not in (row.get("notice_id"), row.get("event_key")) and row.get("notice_id") not in aliases:
-                continue
-        elif "reply_quote" not in turn and (previous_at is None or at.timestamp() <= previous_at):
-            continue
-        candidates.append(row)
+        emissions.append((at, row))
+
+    if "reply_quote" in turn:
+        candidates = [row for _, row in emissions if reply and len(row["message"]) < deliveries.MAX_MESSAGE_CHARS
+                      and reply == _reply_body(row["message"])]
+    else:
+        latest_at = max((at for at, _ in emissions), default=None)
+        candidates = [row for at, row in emissions if at == latest_at
+                      and (previous_at is None or at.timestamp() > previous_at)]
+    if reference is not None:
+        # Alert refs shown in conversation point to the same emission by signature.
+        aliases = {row["signature"] for row in alertrefs.recent_alert_refs(
+            getattr(ctx, "state", None), ref=reference) if row.get("signature")}
+        referenced = [row for _, row in emissions if reference in (row.get("notice_id"), row.get("event_key"))
+                      or row.get("notice_id") in aliases]
+        candidates = [row for row in candidates if row in referenced]
+        if referenced and not candidates:
+            raise _DeicticRefusal("notice_not_in_reply_context")
 
     if len(candidates) > 1:
         raise _DeicticRefusal("deictic_ambiguous")
     if not candidates:
         raise _DeicticRefusal("deictic_unresolved")
-    notice = candidates[0]
-    topic = notice.get("topic", "").casefold()
-    if topic:
-        goals = [row["goal"] for row in lease_rows if row["goal"].casefold() == topic]
-    elif len(notice["message"]) < deliveries.MAX_MESSAGE_CHARS:
-        message = " ".join(notice["message"].casefold().split())
-        goals = [row["goal"] for row in lease_rows
-                 if re.search(rf"(?<!\w){re.escape(row['goal'].casefold())}(?!\w)", message)]
-    else:
-        goals = []
-    if len(goals) > 1:
-        raise _DeicticRefusal("deictic_ambiguous")
-    if not goals:
-        raise _DeicticRefusal("deictic_unresolved")
-    return goals[0]
+    topic = candidates[0].get("topic")
+    if not topic:
+        raise leases.LeaseNotFound("interest_not_found")
+    return leases.resolve_interest_label(lease_rows, topic)["goal"]
 
 
 def _apply(ctx, body, *, session_id, turn_id, turn_origin):
@@ -213,19 +214,17 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
     from proactive_pilot.watchstore import validate_public_topic
 
     raw_text = turn.get("reply_text", turn["text"])
-    spoken = " ".join(raw_text.casefold().replace("’", "'").split())
-    spoken = _COURTESY.sub("", spoken.rstrip(".!?"))
+    spoken = _COURTESY.sub("", " ".join(raw_text.split()).rstrip(".!?。！？"))
     other_request = None
     if action == "dismiss":
         if other_request := _REPLACEMENT.search(spoken):
             spoken = spoken[:other_request.start()]
         match = _DISMISS.fullmatch(spoken)
-        if (_TEMPORARY.search(spoken)
-                or (match and raw_text.rstrip().endswith("?") and not match["request"])):
+        if _TEMPORARY.search(spoken):
             match = None
     else:
         match = _KEEP.fullmatch(spoken)
-    if match is None:
+    if match is None or (is_interest_question(raw_text) and not match["request"]):
         return _refused("no_owner_dismissal" if action == "dismiss" else "no_owner_keep_request")
 
     try:
@@ -238,9 +237,9 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
             goal = _resolve_notice(ctx, store, turn, body.get("notice_reference"), state["leases"].values(), now)
             revision = state["revision"]
         else:
-            goal = leases.public_lease_text(interest)
-            if leases.public_lease_text(spoken_goal).casefold() != goal.casefold():
-                return _refused("interest_not_named")
+            if leases.canonical_interest_label(spoken_goal) != leases.canonical_interest_label(interest):
+                return _refused("interest_not_found")
+            goal = spoken_goal
         if other_request and replacement is None:
             return _refused("replacement_not_named")
         if replacement is not None:
@@ -248,9 +247,12 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
             if other is None:
                 return _refused("replacement_not_named")
             private = context_texts(load_context_snapshot(store, now))
-            replacement = validate_public_topic(leases.public_lease_text(replacement, private_context=private))
-            if leases.public_lease_text(other["goal"]).casefold() != replacement.casefold():
+            spoken_replacement = leases.owner_interest_label(other["goal"], private_context=private)
+            replacement_key = leases.canonical_interest_label(spoken_replacement)
+            if replacement_key != leases.canonical_interest_label(replacement):
                 return _refused("replacement_not_named")
+            validate_public_topic(replacement_key)
+            replacement = spoken_replacement
         if action == "keep":
             changed = leases.record_owner_interest(store, goal=goal, reference=turn["ref"],
                                                    now=now, require_existing=True)
@@ -262,6 +264,8 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
         return {**_refused(error), "note": "Please name the interest you want to dismiss."}
     except leases.LeaseNotFound:
         return _refused("interest_not_found")
+    except leases.LeaseAmbiguous:
+        return _refused("interest_ambiguous")
     except ValueError:
         return _refused("invalid_interest_request")
     except (CorruptStateError, OSError):
