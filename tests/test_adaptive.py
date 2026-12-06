@@ -192,11 +192,13 @@ def test_novel_topic_plans_and_retrieves():
         assert "success" in statuses
 
 
-def test_approved_interest_plan_executes_real_acquisition():
+def test_pinned_interest_plan_executes_real_acquisition():
+    from proactive_pilot.leases import record_owner_interest
+
     with tempfile.TemporaryDirectory() as tmp:
         store = _store(tmp)
-        policy = _policy(adaptive_mode="active", feeds_enabled=True,
-                         public_interests=["marine biology"])
+        record_owner_interest(store, goal="marine biology", reference="owner:keep")
+        policy = _policy(adaptive_mode="active", feeds_enabled=True)
         planner = FakePlanner(_reddit_plan("marine biology"))
         prepared = adaptive.prepare_adaptive_plan(
             policy, SeededClock(NOW.isoformat()), store=store, planner=planner, now=NOW)

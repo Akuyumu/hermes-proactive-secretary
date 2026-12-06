@@ -130,7 +130,7 @@ def _validate_destination(dest: Any) -> str:
 
 _SAFE_ACCOUNT = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
 _SAFE_CALENDAR = re.compile(r"^[A-Za-z0-9._@:+/-]{1,128}$")
-# Human-facing labels (task list names, public interests): bounded, no control
+# Human-facing labels (such as task list names): bounded, no control
 # characters, but spaces and ordinary punctuation are allowed.
 _SAFE_LABEL = re.compile(r"^[^\n\r\t\x00]{1,160}$")
 _SAFE_TIMEZONE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
@@ -139,7 +139,7 @@ _SAFE_MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _SECTIONS = (
     "schema", "version", "timezone", "context_refresh", "notification",
-    "sources", "mail", "calendar", "tasks", "public_interests",
+    "sources", "mail", "calendar", "tasks",
     "public_sources", "adaptive", "bounds", "adapters", "retrieval", "health",
     "preparation", "advanced",
 )
@@ -181,7 +181,6 @@ def default_config() -> dict[str, Any]:
         "mail": {"accounts": [], "aliases": {}},
         "calendar": {"accounts": [], "calendars": []},
         "tasks": {"accounts": [], "lists": [], "adapter": ""},
-        "public_interests": [],
         "public_sources": [],
         # Internal marker: neutral generic defaults deliberately suppress any
         # inherited seed feeds. Never persisted (leading underscore).
@@ -357,6 +356,8 @@ def validate_config(raw: Any) -> dict[str, Any]:
         raise ConfigError("user configuration must be a JSON object",
                           remedy="rewrite user_config.json as a JSON object")
 
+    from .legacy_topics import RETIRED_CONFIG_FIELDS
+    raw = {key: raw[key] for key in raw if key not in RETIRED_CONFIG_FIELDS}
     found = _scan_credentials(raw)
     if found:
         raise ConfigError(
@@ -478,8 +479,6 @@ def validate_config(raw: Any) -> dict[str, Any]:
     if config["tasks"]["adapter"] not in {"", "tasks", "productivity_secretary"}:
         raise ConfigError("unsupported tasks.adapter; use empty, tasks or productivity_secretary")
 
-    config["public_interests"] = _validate_str_list(
-        raw.get("public_interests"), "public_interests", _SAFE_LABEL)
     config["public_sources"] = _validate_public_sources(raw.get("public_sources"))
     # An explicit empty list is authoritative and must clear inherited seed
     # feeds. An omitted list is also neutral for the typed configuration layer
@@ -593,7 +592,10 @@ def validate_config(raw: Any) -> dict[str, Any]:
     if legacy_policy is None:
         legacy_policy = {}
     legacy_policy = _require_mapping(legacy_policy, "advanced.legacy_policy")
-    config["advanced"] = {"legacy_policy": copy.deepcopy(dict(legacy_policy))}
+    config["advanced"] = {"legacy_policy": {
+        key: copy.deepcopy(legacy_policy[key])
+        for key in legacy_policy if key not in RETIRED_CONFIG_FIELDS
+    }}
     provenance_marker = advanced.get("onboarding_provenance")
     if isinstance(provenance_marker, dict):
         marker: dict[str, Any] = {"schema": 1}
@@ -639,7 +641,6 @@ SEEDED_PATHS = (
     "calendar.accounts",
     "calendar.calendars",
     "tasks.lists",
-    "public_interests",
     "preparation.enabled",
     "preparation.scopes",
     "preparation.source_consent",
@@ -663,7 +664,6 @@ _NEUTRAL_EXAMPLE_VALUES = {
     "calendar.accounts": [],
     "calendar.calendars": [],
     "tasks.lists": [],
-    "public_interests": [],
     "preparation.enabled": False,
     "preparation.scopes": [],
     "preparation.source_consent": False,
@@ -672,7 +672,7 @@ _NEUTRAL_EXAMPLE_VALUES = {
 
 _FULL_NEUTRAL_KEYS = frozenset({
     "schema", "version", "timezone", "notification", "sources", "mail",
-    "calendar", "tasks", "public_interests", "public_sources", "adaptive",
+    "calendar", "tasks", "public_sources", "adaptive",
     "bounds", "adapters",
 })
 
@@ -808,7 +808,6 @@ def policy_overrides(config: dict[str, Any]) -> dict[str, Any]:
         "task_accounts": list(config["tasks"]["accounts"]),
         "task_lists": list(config["tasks"]["lists"]),
         "task_adapter": config["tasks"]["adapter"],
-        "public_interests": list(config["public_interests"]),
         "adaptive_mode": config["adaptive"]["mode"],
         "adaptive_privacy_review_enabled": config["adaptive"]["privacy_review"],
         "adaptive_inferred_goals_enabled": config["adaptive"]["inferred_goals"],
@@ -925,6 +924,18 @@ def _read_native_setting(native: Any) -> tuple[str, Any]:
     return _classify_native(value)
 
 
+def native_config_payload(native: Any, config: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a persisted payload from the validated config and any pending migration data."""
+    from .legacy_topics import preserve_unmigrated_settings
+
+    state, raw = _read_native_setting(native)
+    if state == "invalid":
+        raise ConfigError(f"invalid native user_config setting: {raw}")
+    payload = {key: copy.deepcopy(value) for key, value in config.items()
+               if not str(key).startswith("_")}
+    return preserve_unmigrated_settings(raw, payload)
+
+
 # Ordinary native settings controls. These are the SAME validated fields the
 # CLI/file owner uses; the native form is not a second preference store.
 NATIVE_FLAT_FIELDS = {
@@ -940,7 +951,6 @@ NATIVE_FLAT_FIELDS = {
     "mail_enabled": ("sources", "mail"),
     "calendar_enabled": ("sources", "calendar"),
     "tasks_enabled": ("sources", "tasks"),
-    "public_interests": ("public_interests",),
     "public_sources": ("public_sources",),
     "discovery_mode": ("adaptive", "mode"),
     "discovery_privacy_review": ("adaptive", "privacy_review"),
@@ -983,7 +993,7 @@ def _read_native_flat_setting(native: Any) -> tuple[str, Any]:
             value = getter(key, _UNSET)
             if value is _UNSET:
                 continue
-            if key in {"public_interests", "public_sources"} and isinstance(value, str):
+            if key == "public_sources" and isinstance(value, str):
                 try:
                     value = json.loads(value) if value.strip() else []
                 except ValueError:
@@ -1070,7 +1080,6 @@ def native_flat_values(config: Mapping[str, Any]) -> dict[str, Any]:
         "mail_enabled": sources["mail"],
         "calendar_enabled": sources["calendar"],
         "tasks_enabled": sources["tasks"],
-        "public_interests": copy.deepcopy(validated["public_interests"]),
         "public_sources": copy.deepcopy(validated["public_sources"]),
         "discovery_mode": adaptive["mode"],
         "discovery_privacy_review": adaptive["privacy_review"],
@@ -1194,24 +1203,6 @@ def _read_config_file(path: str | Path) -> Any:
             f"cannot read user configuration {path}: {exc}",
             remedy="fix or remove the file, or re-run `hermes secretary configure init`",
         ) from exc
-
-
-def read_legacy_topic_settings(path: str | Path, *, native: Any = None) -> dict:
-    """Read the raw topic settings, including a file at an older config version."""
-    config = {}
-    getter = _native_getter(native)
-    if getter is not None:
-        flat = getter("public_interests", _UNSET)
-        if flat is not _UNSET:
-            config["public_interests"] = flat
-    state, blob = _read_native_setting(native)
-    if state == "invalid":
-        raise ConfigError(f"invalid native user_config setting: {blob}")
-    if state == "ok":
-        config[NATIVE_SETTINGS_KEY] = blob
-    if Path(path).exists():
-        config["user_config.json"] = _read_config_file(path)
-    return config
 
 
 def load_user_config(
@@ -1403,8 +1394,6 @@ def migrate_legacy(
             raise ConfigError("task_adapter is not a safe adapter name")
         config["tasks"]["adapter"] = adapter_text
         report["mapped"].append("tasks.adapter (explicit migration input)")
-    config["public_interests"] = _validate_str_list(
-        policy.get("public_interests"), "public_interests", _SAFE_LABEL)
 
     seeds = policy.get("feed_seed_sources")
     if isinstance(seeds, list):
@@ -1480,7 +1469,9 @@ def migrate_legacy(
         "firecrawl_timeout_seconds", "firecrawl_cooldown_minutes",
         "firecrawl_cache_ttl_minutes",
     }
-    retained = {k: copy.deepcopy(policy[k]) for k in policy if k not in _mapped_keys}
+    from .legacy_topics import RETIRED_CONFIG_FIELDS
+    retained = {k: copy.deepcopy(policy[k])
+                for k in policy if k not in _mapped_keys and k not in RETIRED_CONFIG_FIELDS}
     config["advanced"] = {"legacy_policy": retained}
     if discovery:
         config["advanced"]["legacy_account_discovery"] = discovery
@@ -1540,5 +1531,5 @@ __all__ = [
     "ConfigError", "LoadedConfig", "default_config", "validate_config",
     "load_user_config", "migrate_legacy", "migrate_config", "policy_overrides",
     "apply_user_config", "native_flat_values", "native_flat_changes",
-    "project_native_settings", "read_legacy_topic_settings", "schema_summary",
+    "project_native_settings", "schema_summary",
 ]

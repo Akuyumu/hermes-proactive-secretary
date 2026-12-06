@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -438,41 +437,18 @@ def prepare_inferred_plan(
 
 
 INTEREST_STATE = "interest_discovery.json"
-_INTEREST_PRIVATE = re.compile(
-    r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\+?\d[\d ()-]{7,}\d|"
-    r"\b(?:[A-Za-z]*\d[A-Za-z0-9_-]{8,})\b")
-
-
-def approved_interest_targets(policy: dict[str, Any]) -> list[str]:
-    """Bounded approved interests, with private identifiers rejected."""
-    raw = policy.get("public_interests")
-    if not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    for value in raw:
-        text = " ".join(str(value or "").split())
-        if not text or len(text) > 160 or _INTEREST_PRIVATE.search(text):
-            continue
-        if text not in out:
-            out.append(text)
-        if len(out) >= 10:
-            break
-    return out
 
 
 def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
                            planner: Any, now: datetime,
-                           plan_timeout: float | None = None, leases=None) -> dict[str, Any] | None:
+                           plan_timeout: float | None = None, leases: LeaseSelection) -> dict[str, Any] | None:
     """Rotate one approved interest into a real bounded public query plan.
 
     Cache-first: a fresh plan for the same interest is reused with ZERO model
     call. A new installation has no interests and therefore enters none of this.
     """
-    interests = approved_interest_targets(policy)
     from .interest_feedback import filter_interest_targets
-    interests = filter_interest_targets(interests, policy, now)
-    if leases is not None:
-        interests = [topic for topic in interests if leases.goal_status(topic) is not False]
+    interests = filter_interest_targets(leases.pinned_interests, policy, now)
     if not interests:
         return None
     cadence = max(1, int(policy.get("adaptive_plan_cadence_minutes", 360))) * 60
@@ -497,7 +473,6 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
             "version": 1,
             "origin": "approved_interest",
         }
-        managed = leases is not None and leases.goal_status(interest) is not None
         if cached:
             try:
                 planned = datetime.fromisoformat(str(cached.get("planned_at") or ""))
@@ -509,7 +484,7 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
                     return {"status": "prepared", "reason": "", "watch": watch,
                             "plan": plan, "used_model": False,
                             "planning_deferred": False, "origin": "approved_interest",
-                            "lease_managed": managed, "cached": True}
+                            "lease_managed": True, "cached": True}
         plan, used_model = plan_for_watch(
             watch, policy, planner, now=now, force=True, plan_timeout=plan_timeout)
         plans[key] = {"plan": plan, "planned_at": now.isoformat(),
@@ -519,15 +494,14 @@ def _prepare_interest_plan(policy: dict[str, Any], clock: Any, *, store: Any,
                          key=lambda pair: str((pair[1] or {}).get("planned_at") or ""),
                          reverse=True)
         recent = dict(ordered[:10])
-        if leases is not None:
-            recent.update((key, row) for key, row in ordered[10:]
-                          if leases.goal_status((row or {}).get("interest")) is not None)
+        recent.update((key, row) for key, row in ordered[10:]
+                      if leases.goal_status((row or {}).get("interest")) is not None)
         data = {"schema": 1, "cursor": (cursor + 1) % len(interests),
                 "plans": recent}
         store.save(INTEREST_STATE, data)
     return {"status": "prepared", "reason": "", "watch": watch, "plan": plan,
             "used_model": bool(used_model), "planning_deferred": False,
-            "origin": "approved_interest", "lease_managed": managed, "cached": False}
+            "origin": "approved_interest", "lease_managed": True, "cached": False}
 
 
 def prepare_adaptive_plan(
@@ -1091,16 +1065,15 @@ def collect_adaptive(
                 watch["plan"] = plan
                 inferred_goal = True
             elif str(prepared.get("origin") or "") == "approved_interest":
-                # Approved interests are planned from policy, NOT persisted in
-                # the explicit watch store. Validate the prepared watch directly
-                # (still approved + same identity/version) instead of looking it
-                # up as a watchstore record and silently deferring.
+                # Pinned interests live in the lease store. Recheck the pin
+                # because the owner may withdraw it after planning.
+                from .interest_feedback import filter_interest_targets
                 prepared_watch = dict(prepared.get("watch") or {})
                 topic = str(prepared_watch.get("public_topic") or "")
                 if (not plan or prepared_watch.get("origin") != "approved_interest"
                         or prepared_watch.get("id") != watch_id
                         or lease_status(prepared_watch) is False
-                        or topic not in approved_interest_targets(policy)):
+                        or topic not in filter_interest_targets(leases.pinned_interests, policy, now)):
                     return _empty_summary("deferred", "approved interest changed between planning and acquisition")
                 watch = prepared_watch
                 watch["plan"] = plan

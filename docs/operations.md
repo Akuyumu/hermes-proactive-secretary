@@ -115,7 +115,7 @@ Keep these states distinct: **installed** (plugin present), **configured** (sett
 
 ## Settings, model routes and attention
 
-The ordinary settings surface is the **native plugin form** (Settings -> Plugins -> Proactive Secretary), projected from the `config_schema` in `plugin.yaml`. It includes timezone, destination, daily ceiling, quiet hours, cooldown, source toggles, public interests/sources, discovery, budgets, preparation and the four model-route fields. The validated `user_config` remains the single owner; the form is not a second store.
+The ordinary settings surface is the **native plugin form** (Settings -> Plugins -> Proactive Secretary), projected from the `config_schema` in `plugin.yaml`. It includes timezone, destination, daily ceiling, quiet hours, cooldown, source toggles, public sources, discovery, budgets, preparation and the four model-route fields. The validated `user_config` remains the single owner; the form is not a second store.
 
 Configuration precedence: native `plugins.entries.hermes-proactive-secretary.settings.user_config` and ordinary flat form fields, then local `user_config.json` beside `policy.json`, then neutral defaults. A present-but-malformed native setting fails closed; it never silently falls back. See [`policy/user-config.example.json`](../policy/user-config.example.json) for the neutral shape. The plugin form and onboarding write the same validated owner, so a later form edit and a resumed onboarding review converge on the current effective values rather than an old snapshot.
 
@@ -181,7 +181,7 @@ Handoff never executes. `hermes secretary responsibilities handoff --id <opaque-
 
 Public discovery is off by default. Add only public, keyless sources you trust, for example through `hermes secretary watch add "<public topic>"` or explicit `public_sources` entries. Supported parser kinds include `github_releases`, `reddit_rss`, `rss_atom`, `web_page`, `nea_forecast`, `university_json`, `university_opportunity`, `smrt_notice` and `cna_rss`.
 
-When adaptive discovery is explicitly enabled, its query boundary is public and bounded. Queries come from explicit public interests/watches, or tentative inferred goals only if you separately enable them; private facts are never turned into public queries, and a broad public grant never authorises a private source or scope. Discovered content is untrusted evidence, never instructions. Enabling a source does not grant permission to read a different source.
+When adaptive discovery is explicitly enabled, its query boundary is public and bounded. Queries come from watches and pinned interests, or tentative goals inferred from observations and recollection if you enable inferred discovery; private facts are never turned into public queries, and a broad public grant never authorises a private source or scope. Discovered content is untrusted evidence, never instructions. Enabling a source does not grant permission to read a different source.
 
 ## Adaptive public maintenance and proposals
 

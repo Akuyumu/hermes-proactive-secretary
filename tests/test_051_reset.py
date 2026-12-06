@@ -81,7 +81,6 @@ def owner_config():
         "mail": {"accounts": ["owner@example.test"], "aliases": {"work": "owner@example.test"}},
         "calendar": {"accounts": ["owner@example.test"], "calendars": ["primary"]},
         "tasks": {"accounts": ["owner@example.test"], "lists": ["Inbox"], "adapter": "tasks"},
-        "public_interests": ["local transit"],
         "public_sources": [{"kind": "rss", "url": "https://example.test/feed.xml"}],
         "adaptive": {"mode": "active", "privacy_review": True, "inferred_goals": True},
         "health": {"critical_sources": ["mail:formal"]},
@@ -273,7 +272,7 @@ class ResetOutcomeTests(unittest.TestCase):
         self.assertEqual(saved["timezone"], "UTC")
         self.assertEqual(saved["notification"], userconfig.default_config()["notification"])
         self.assertFalse(any(saved["sources"].values()))
-        self.assertEqual(saved["public_interests"], [])
+        self.assertNotIn("public_interests", saved)
         self.assertEqual(saved["adaptive"]["mode"], "disabled")
         self.assertFalse(saved["preparation"]["enabled"])
 

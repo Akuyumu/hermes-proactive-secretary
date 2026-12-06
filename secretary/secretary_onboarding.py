@@ -94,7 +94,6 @@ def default_state() -> dict[str, Any]:
             "calendar_accounts": [],
             "calendars": [],
             "task_lists": [],
-            "public_interests": [],
         },
         "destination": {"target": "", "status": "unconfigured", "challenge": "",
                         "confirmed_at": ""},
@@ -295,7 +294,6 @@ def _merge_scope(state: dict[str, Any], patch: Any) -> None:
         "calendar_accounts": re.compile(r"^[A-Za-z0-9._@+-]{1,64}$"),
         "calendars": re.compile(r"^[A-Za-z0-9._@:+/-]{1,128}$"),
         "task_lists": _SAFE_LABEL,
-        "public_interests": _SAFE_LABEL,
     }
     for key, pattern in rules.items():
         if key in patch:
@@ -409,12 +407,31 @@ class OnboardingService:
             self._seed_from_effective_config(state)
             return state
         state = default_state()
+        scope_keys = state["source_scope"].keys()
+
+        def current_scope(scope):
+            return {name: copy.deepcopy(scope[name]) for name in scope_keys if name in scope}
+
+        def current_markers(markers):
+            return [marker for marker in markers or [] if isinstance(marker, str)
+                    and (not marker.startswith("scope:") or marker[6:] in scope_keys)]
+
         for key in state:
             if key in raw:
-                if isinstance(state[key], dict) and isinstance(raw[key], dict):
+                if key == "source_scope":
+                    if isinstance(raw[key], dict):
+                        state[key].update(current_scope(raw[key]))
+                elif isinstance(state[key], dict) and isinstance(raw[key], dict):
                     state[key].update(copy.deepcopy(raw[key]))
                 else:
                     state[key] = copy.deepcopy(raw[key])
+        state["decided"] = current_markers(state["decided"])
+        applied = state["applied"]
+        if isinstance(applied, dict):
+            if isinstance(applied.get("source_scope"), dict):
+                applied["source_scope"] = current_scope(applied["source_scope"])
+            if "decided" in applied:
+                applied["decided"] = current_markers(applied["decided"])
         self._seed_from_effective_config(state)
         return state
 
@@ -450,7 +467,7 @@ class OnboardingService:
                 "notification.daily_normal_cap", "notification.quiet_start_hour",
                 "notification.quiet_end_hour", "sources.mail", "sources.calendar",
                 "sources.tasks", "mail.accounts", "calendar.accounts",
-                "calendar.calendars", "tasks.lists", "public_interests",
+                "calendar.calendars", "tasks.lists",
                 "preparation.enabled", "preparation.scopes",
                 "preparation.source_consent", "preparation.mode",
             ) if raw_value(config, path) != raw_value(neutral, path)}
@@ -588,12 +605,6 @@ class OnboardingService:
                     # Explicit-empty scope is a decision and must stay empty.
                     scope[field] = list((config.get(section) or {}).get(key) or [])
                 decided.add(f"scope:{field}")
-        if "public_interests" in known:
-            current = list(scope.get("public_interests") or [])
-            if _safe_to_refresh("scope:public_interests", "source_scope",
-                                "public_interests", current):
-                scope["public_interests"] = list(config.get("public_interests") or [])
-            decided.add("scope:public_interests")
 
         # Existing native route controls are operator/user choices. Read only
         # this plugin's four declared route keys; absent keys are not guessed.
@@ -1088,7 +1099,7 @@ class OnboardingService:
         src = str(Path(__file__).resolve().parent.parent / "src")
         if src not in sys.path:
             sys.path.insert(0, src)
-        from proactive_pilot.userconfig import (native_flat_changes,
+        from proactive_pilot.userconfig import (native_config_payload, native_flat_changes,
                                                 project_native_settings,
                                                 validate_config)
 
@@ -1113,7 +1124,6 @@ class OnboardingService:
             "scope:calendar_accounts": "calendar.accounts",
             "scope:calendars": "calendar.calendars",
             "scope:task_lists": "tasks.lists",
-            "scope:public_interests": "public_interests",
         }
         for marker, path in field_markers.items():
             if marker in decided:
@@ -1152,7 +1162,7 @@ class OnboardingService:
                                          "sources.mail", "sources.calendar",
                                          "sources.tasks", "mail.accounts",
                                          "calendar.accounts", "calendar.calendars",
-                                         "tasks.lists", "public_interests",
+                                         "tasks.lists",
                                          "preparation.enabled", "preparation.scopes",
                                          "preparation.source_consent",
                                          "preparation.mode")},
@@ -1206,12 +1216,9 @@ class OnboardingService:
                 if not isinstance(node, dict):
                     raise OnboardingError(f"native {section} settings are malformed")
                 node[field] = list(scope[scope_key])
-        if "scope:public_interests" in decided:
-            config["public_interests"] = list(scope["public_interests"])
 
         validated = validate_config(config)
-        persisted = {key: value for key, value in validated.items()
-                     if not str(key).startswith("_")}
+        persisted = native_config_payload(self.ctx, validated)
         writer = self._settings_writer
         if writer is None and not _has_callable(self.ctx, "set_config"):
             raise OnboardingError("native settings writer is unavailable")

@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from proactive_pilot import data_migration, leases, legacy_topics, userconfig
+from proactive_pilot import data_migration, leases, legacy_topics
 from proactive_pilot.clock import SeededClock
 from proactive_pilot.state import StateStore
 
@@ -84,18 +84,17 @@ def test_dict_and_blob_shapes_are_read_and_deduplicated(store):
     config_path = store.root.parent / "user_config.json"
     old_blob = {"schema": 1, "version": 0, "public_interests": [TOPIC.upper(), "urban forests"]}
     config_path.write_text(json.dumps(old_blob))
-    config = userconfig.read_legacy_topic_settings(
-        config_path, native={"public_interests": json.dumps({"topics": [TOPIC, OTHER_TOPIC]}),
+    config = legacy_topics._read_settings(
+        config_path, {"public_interests": json.dumps({"topics": [TOPIC, OTHER_TOPIC]}),
                              "user_config": json.dumps({"topics": ["tidal currents", OTHER_TOPIC]})},
     )
-    assert legacy_topics.effective_topics(config) == [
+    result = legacy_topics.migrate_topics(store, config=config)
+    assert result["migrated"] == [
         {"topic": TOPIC, "provenance": "public_interests"},
         {"topic": OTHER_TOPIC, "provenance": "public_interests"},
         {"topic": "tidal currents", "provenance": "user_config"},
         {"topic": "urban forests", "provenance": "user_config.json"},
     ]
-    result = legacy_topics.migrate_topics(store, config=config)
-    assert result["migrated"] == legacy_topics.effective_topics(config)
     assert result["skipped"] == [
         {"topic": OTHER_TOPIC, "provenance": "user_config", "reason": "duplicate"},
         {"topic": TOPIC.upper(), "provenance": "user_config.json", "reason": "duplicate"},
@@ -109,7 +108,6 @@ def test_dict_and_blob_shapes_are_read_and_deduplicated(store):
 ])
 def test_empty_or_missing_migrates_nothing_and_creates_nothing(tmp_path, config):
     store = SimpleNamespace(root=tmp_path / "var", clock=SeededClock("2026-12-01T00:00:00+00:00"))
-    assert legacy_topics.effective_topics(config) == []
     result = legacy_topics.migrate_topics(store, config=config)
     assert result["outcome"] == "empty"
     assert result["migrated"] == result["skipped"] == []
@@ -205,10 +203,14 @@ def test_cap_counts_existing_pins_and_reports_overflow(store, monkeypatch):
     assert leases.lease_state(store)["leases"][pin["id"]] == pin
 
 
-def test_startup_failure_logs_and_continues(plugin, monkeypatch, capsys):
-    package, _ = plugin
+def test_failed_migration_leaves_the_key_in_place(plugin, monkeypatch, capsys):
+    package, paths = plugin
     registered = []
-    ctx = SimpleNamespace(get_config={"public_interests": [TOPIC]}.get,
+    settings = {"public_interests": [TOPIC], "user_config": {"public_interests": [OTHER_TOPIC]}}
+    original_file = json.dumps({"public_interests": [TOPIC]})
+    paths.user_config_path().write_text(original_file)
+    ctx = SimpleNamespace(get_config=settings.get, unset_config=settings.__delitem__,
+                          set_config=settings.__setitem__,
                           register_cli_command=lambda **spec: registered.append(spec["name"]))
 
     def fail(*args, **kwargs):
@@ -218,6 +220,100 @@ def test_startup_failure_logs_and_continues(plugin, monkeypatch, capsys):
     package.register(ctx)
     assert registered == ["secretary"]
     assert "legacy topics migration failed (OSError)" in capsys.readouterr().err
+    assert settings == {"public_interests": [TOPIC], "user_config": {"public_interests": [OTHER_TOPIC]}}
+    assert paths.user_config_path().read_text() == original_file
+
+
+@pytest.mark.parametrize("prior_migration", [False, True])
+def test_upgraded_config_has_the_key_removed_after_migration(plugin, prior_migration):
+    package, paths = plugin
+    original = {"version": 0, "public_interests": [TOPIC], "timezone": "Asia/Singapore"}
+    paths.user_config_path().write_text(json.dumps(original))
+    settings = {
+        "public_interests": [TOPIC],
+        "user_config": json.dumps({"public_interests": [OTHER_TOPIC], "mail": {"accounts": ["owner"]}}),
+        "discovery_inferred_goals": True,
+    }
+    ctx = SimpleNamespace(get_config=settings.get, unset_config=settings.__delitem__,
+                          set_config=settings.__setitem__, register_cli_command=lambda **spec: None)
+    if prior_migration:
+        prior_store = StateStore(paths.state_dir(), SeededClock("2026-12-01T00:00:00+00:00"))
+        legacy_topics.migrate_topics(
+            prior_store, config=legacy_topics._read_settings(paths.user_config_path(), ctx))
+
+    package.register(ctx)
+    assert settings == {
+        "user_config": json.dumps({"mail": {"accounts": ["owner"]}}),
+        "discovery_inferred_goals": True,
+    }
+    assert json.loads(paths.user_config_path().read_text()) == {
+        "version": 0, "timezone": "Asia/Singapore",
+    }
+    current = StateStore(paths.state_dir(), SeededClock("2026-12-02T00:00:00+00:00"))
+    assert {row["goal"] for row in leases.lease_state(current)["leases"].values()} == {TOPIC, OTHER_TOPIC}
+    rows = _rows(current)
+    outcomes = ["pending", "completed"]
+    if prior_migration:
+        outcomes.append("already_migrated")
+    assert [row["outcome"] for row in rows] == [*outcomes, "removed", "removed"]
+    assert rows[-2]["settings"] == ["native flat setting", "native user_config"]
+    assert rows[-1]["settings"] == ["user_config.json"]
+    journal_before = _journal(current).read_bytes()
+    package.register(ctx)
+    assert _journal(current).read_bytes() == journal_before
+
+
+def test_explicitly_cleared_setting_skips_migration_and_preserves_older_values(plugin):
+    package, paths = plugin
+    original = json.dumps({"public_interests": [TOPIC]})
+    paths.user_config_path().write_text(original)
+    settings = {"public_interests": []}
+    ctx = SimpleNamespace(get_config=settings.get, unset_config=settings.__delitem__,
+                          register_cli_command=lambda **spec: None)
+    package.register(ctx)
+    assert settings == {"public_interests": []}
+    assert paths.user_config_path().read_text() == original
+    assert not paths.state_dir().exists()
+
+
+def test_real_host_settings_delete_only_the_retired_values(tmp_path, monkeypatch, store):
+    host = pytest.importorskip("hermes_cli.plugins_context", exc_type=ImportError)
+    from hermes_cli import config as host_config
+    from hermes_cli.plugins_manifest import PluginManifest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(host_config, "get_config_path", lambda: path)
+    pid = "hermes-proactive-secretary"
+    path.write_text(
+        "plugins:\n  entries:\n"
+        f"    {pid}:\n"
+        "      settings:\n"
+        "        timezone: UTC  # keep this comment\n"
+        f"        public_interests: [{TOPIC}]\n"
+        "        user_config:\n"
+        f"          public_interests: [{OTHER_TOPIC}]\n"
+        "          notification:\n"
+        "            daily_normal_cap: 5\n"
+        "    sibling-plugin:\n"
+        "      settings:\n"
+        "        enabled: true\n"
+    )
+    ctx = host.PluginContext(PluginManifest(name=pid), None)
+    assert ctx.get_config("public_interests") == [TOPIC]
+
+    legacy_topics.migrate_settings(
+        native=ctx, path=tmp_path / "user_config.json", state_dir=store.root, clock=store.clock)
+
+    assert ctx.get_config("public_interests", "missing") == "missing"
+    assert ctx.get_config("user_config") == {"notification": {"daily_normal_cap": 5}}
+    assert ctx.get_config("timezone") == "UTC"
+    config = host_config.read_user_config_raw(path)
+    assert config["plugins"]["entries"]["sibling-plugin"] == {"settings": {"enabled": True}}
+    assert "# keep this comment" in path.read_text()
+    assert "public_interests" not in path.read_text()
+    assert leases.lease_state(store)["pinned"] == 2
+    assert _rows(store)[-1]["outcome"] == "removed"
 
 
 def test_startup_imports_file_topics_and_status_only_reads(plugin, monkeypatch, capsys):

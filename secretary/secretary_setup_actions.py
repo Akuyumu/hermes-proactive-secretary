@@ -40,6 +40,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +61,7 @@ RESET_REASON = "owner_confirmed_reset_and_onboard"
 CLEARED_FIELDS = (
     "onboarding interview progress, answers, proposals and history",
     "everyday notification preferences (timezone, delivery target, quiet hours, daily cap, spacing, persona)",
-    "public interests and discovery preferences",
+    "discovery preferences",
     "reading permissions (mail, calendar, tasks, public feeds, obligations, private preparation)",
 )
 PRESERVED_FIELDS = (
@@ -276,6 +277,10 @@ class SetupActions:
             "configured-unverified": "unverified",
             "configured-stale": "stale",
             "verified-fresh": "fresh",
+            "verified-cached": "cached",
+            "configured-partial": "partial",
+            "configured-failing": "unavailable",
+            "lapsed": "lapsed",
             "unavailable": "unavailable",
         }.get(status, "unverified")
 
@@ -288,7 +293,7 @@ class SetupActions:
                          or (config.get("calendar") or {}).get("calendars") or []),
             "tasks": ((config.get("tasks") or {}).get("accounts")
                       or (config.get("tasks") or {}).get("lists") or []),
-            "public": (config.get("public_sources") or config.get("public_interests") or []),
+            "public": config.get("public_sources") or [],
             "obligations": (config.get("mail") or {}).get("accounts") or [],
         }
         enabled = {
@@ -483,7 +488,7 @@ class SetupActions:
         int_keys = {"daily_normal_cap", "quiet_start_hour", "quiet_end_hour",
                     "cooldown_minutes", "collector_budget_seconds",
                     "max_candidates_per_kind", "feed_max_sources_per_run"}
-        list_keys = {"public_interests", "public_sources", "preparation_scopes"}
+        list_keys = {"public_sources", "preparation_scopes"}
         preparation_modes = {"", "review_only", "prepare_private", "prepare_and_approve"}
         clean: dict[str, Any] = {}
         for key, value in values.items():
@@ -537,7 +542,7 @@ class SetupActions:
                     "obligations", "preparation_enabled", "preparation_source_consent"):
             if not bool(before.get(key)) and bool(after.get(key)):
                 expanding.append(key)
-        for key in ("public_interests", "public_sources", "preparation_scopes"):
+        for key in ("public_sources", "preparation_scopes"):
             prior = {_digest(item) for item in (before.get(key) or [])}
             if any(_digest(item) not in prior for item in (after.get(key) or [])):
                 expanding.append(key)
@@ -555,9 +560,37 @@ class SetupActions:
     def settings(self) -> dict[str, Any]:
         loaded = self._load_effective()
         values = userconfig.native_flat_values(loaded.config)
+        discovery = self._discovery_status(values["discovery_mode"])
         return {"ok": True, "revision": self._settings_revision(loaded),
                 "present": bool(loaded.present), "source": str(loaded.source),
-                "values": values}
+                "values": values, "discovery": discovery}
+
+    def _discovery_status(self, mode: str) -> dict[str, Any]:
+        from proactive_pilot.discovery_search import recent_searches
+        from proactive_pilot.leases import lease_state
+        from proactive_pilot.state import CorruptStateError
+
+        store = SimpleNamespace(root=self._config_path.parent / "var")
+        discovery: dict[str, Any] = {"mode": mode}
+        try:
+            state = lease_state(store, now=self._clock())
+            discovery["leases"] = {key: state[key] for key in ("pinned", "active", "lapsed")}
+            active_urls = {row["source"]["url"] for row in state["leases"].values()
+                           if row["status"] == "active"}
+            discovery["lapsed_sources"] = [
+                {"id": row["id"], "goal": row["goal"], "status": "lapsed",
+                 "reason": row["lapse_reason"]}
+                for row in state["leases"].values()
+                if row["status"] == "lapsed" and row["source"]["url"]
+                and row["source"]["url"] not in active_urls
+            ][:5]
+        except (CorruptStateError, OSError, ValueError, KeyError, TypeError):
+            discovery["leases"] = None
+        try:
+            discovery["recent_searches"] = recent_searches(store)
+        except (OSError, ValueError):
+            discovery["recent_searches"] = None
+        return discovery
 
     @staticmethod
     def _expansion_details(keys: list[str]) -> list[dict[str, str]]:
@@ -569,7 +602,6 @@ class SetupActions:
             "obligations": ("Check mail for obligations", "Scan already-connected mail accounts for due payments and orders."),
             "preparation_enabled": ("Draft private preparation", "Draft for responsibilities you already accepted."),
             "preparation_source_consent": ("Let preparation use checked facts", "Use fresh facts from sources you already enabled; no new connector."),
-            "public_interests": ("Add public topics", "Track the listed public topics; this does not connect an account."),
             "public_sources": ("Add public sources", "Read the listed public sources; this does not connect a private account."),
             "preparation_scopes": ("Add preparation scopes", "Preparation may use the additional scopes listed, only where already authorised."),
             "preparation_mode": ("Change autonomy mode", "Use the newly selected preparation mode; a legacy blank value could permit earlier configuration."),
@@ -666,14 +698,14 @@ class SetupActions:
                                    f"Settings backup failed; nothing was changed ({type(exc).__name__}).",
                                    status_code=503) from exc
 
-        persisted = {key: copy.deepcopy(value) for key, value in validated.items()
-                     if not str(key).startswith("_")}
+        persisted = userconfig.native_config_payload(self.ctx, validated)
         try:
             self.ctx.set_config(userconfig.NATIVE_SETTINGS_KEY, persisted)
             projected = userconfig.project_native_settings(self.ctx, validated)
         except Exception as exc:  # noqa: BLE001
             try:
-                self.ctx.set_config(userconfig.NATIVE_SETTINGS_KEY, _public_config(loaded.config))
+                previous = userconfig.native_config_payload(self.ctx, loaded.config)
+                self.ctx.set_config(userconfig.NATIVE_SETTINGS_KEY, previous)
                 userconfig.project_native_settings(self.ctx, loaded.config)
             except Exception:  # noqa: BLE001
                 pass
@@ -711,7 +743,6 @@ class SetupActions:
         sources = candidate.setdefault("sources", {})
         for key in ("public_feeds", "obligations", "mail", "calendar", "tasks"):
             sources[key] = False
-        candidate["public_interests"] = []
         candidate["adaptive"] = copy.deepcopy(defaults["adaptive"])
         candidate["preparation"] = copy.deepcopy(defaults["preparation"])
         advanced = candidate.setdefault("advanced", {})
@@ -889,8 +920,7 @@ class SetupActions:
                   original_preferences: Mapping[str, Any], preferences_file_existed: bool) -> bool:
         ok = True
         try:
-            persisted = {key: copy.deepcopy(value) for key, value in original_config.items()
-                         if not str(key).startswith("_")}
+            persisted = userconfig.native_config_payload(self.ctx, original_config)
             self.ctx.set_config(userconfig.NATIVE_SETTINGS_KEY, persisted)
             userconfig.project_native_settings(self.ctx, original_config)
         except Exception:  # noqa: BLE001
@@ -939,8 +969,7 @@ class SetupActions:
                                        "Settings changed during confirmation. Nothing was reset.",
                                        status_code=409)
             self._consume_challenge(digest, revision)
-            persisted = {key: copy.deepcopy(value) for key, value in reset_config.items()
-                         if not str(key).startswith("_")}
+            persisted = userconfig.native_config_payload(self.ctx, reset_config)
             projected: list[str] = []
             try:
                 self.ctx.set_config(userconfig.NATIVE_SETTINGS_KEY, persisted)

@@ -129,7 +129,6 @@ def _file_config(*, cap=3, explicit_empty=False):
         "calendar": {"accounts": ["work-cal"],
                      "calendars": ["primary", "team@group.calendar.google.com"]},
         "tasks": {"accounts": ["task-work"], "lists": ["My Tasks"], "adapter": "tasks"},
-        "public_interests": [] if explicit_empty else ["distributed systems"],
         "public_sources": [] if explicit_empty else [{
             "kind": "github_releases",
             "url": "https://api.github.com/repos/example/project/releases"}],
@@ -202,7 +201,7 @@ class ProjectionRepairTests(_DataDir):
         self.assertEqual(cfg["calendar"]["calendars"],
                          ["primary", "team@group.calendar.google.com"])
         self.assertEqual(cfg["tasks"]["lists"], ["My Tasks"])
-        self.assertEqual(cfg["public_interests"], ["distributed systems"])
+        self.assertNotIn("public_interests", cfg)
         self.assertEqual(cfg["public_sources"][0]["url"],
                          "https://api.github.com/repos/example/project/releases")
         self.assertEqual(cfg["advanced"]["legacy_policy"],
@@ -226,10 +225,10 @@ class ProjectionRepairTests(_DataDir):
         with mock.patch.object(sc, "get_native_context", return_value=ctx):
             rc, result = self._configure("project")
         self.assertEqual(rc, 0, result)
-        self.assertEqual(ctx.settings["public_interests"], [])
+        self.assertNotIn("public_interests", ctx.settings)
         self.assertEqual(ctx.settings["public_sources"], [])
         loaded = uc.load_user_config(path, native=ctx)
-        self.assertEqual(loaded.config["public_interests"], [])
+        self.assertNotIn("public_interests", loaded.config)
         self.assertEqual(loaded.config["public_sources"], [])
         self.assertEqual(path.read_bytes(), before)
 
@@ -287,7 +286,7 @@ class ProjectionRepairTests(_DataDir):
         prefs_path = _write_json(data / "preferences.json",
                                 {"schema": 1, "explicit": [], "inferred": [],
                                  "snoozes": [], "paused": {"active": False}})
-        ctx = FormCtx({"daily_normal_cap": 5, "public_interests": []})
+        ctx = FormCtx({"daily_normal_cap": 5, "public_sources": []})
         state = MemoryState()
         state.set("onboarding_state", {"status": "in_progress", "settings": {"timezone": "UTC"}})
         backup = config_backup.create_backup(data, native=ctx, state=state,
@@ -338,7 +337,8 @@ class ProjectionRepairTests(_DataDir):
         self.assertTrue(result["native_projection"]["projected"])
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(ctx.settings["daily_normal_cap"], 4)
-        self.assertEqual(ctx.settings["public_interests"], ["distributed systems"])
+        self.assertNotIn("public_interests", ctx.settings)
+        self.assertEqual(ctx.settings["public_sources"], _file_config()["public_sources"])
 
 
 class OnboardingConvergenceTests(_DataDir):
@@ -388,12 +388,11 @@ class OnboardingConvergenceTests(_DataDir):
         svc = self._service(ctx)
         svc.update(settings={"timezone": "UTC"}, destination="local",
                    grants={"public_sources": True},
-                   source_scope={"public_interests": ["marine biology"]},
                    explicit_consent=True)
         svc.confirm(user_confirmed=True, apply_settings=True)
         saved = ctx.settings["user_config"]
         self.assertTrue(saved["sources"]["public_feeds"])
-        self.assertEqual(saved["public_interests"], ["marine biology"])
+        self.assertNotIn("public_interests", saved)
         self.assertNotIn("public_sources", saved["sources"])
         loaded = uc.load_user_config(native=ctx)
         self.assertTrue(loaded.config["sources"]["public_feeds"])

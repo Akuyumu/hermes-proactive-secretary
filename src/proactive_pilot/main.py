@@ -94,39 +94,12 @@ def _diag(payload: dict) -> None:
     sys.stderr.write(json.dumps(payload, indent=2) + "\n")
 
 
-_PRIVATE_IDENTIFIER = __import__("re").compile(
-    r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\+?\d[\d ()-]{7,}\d|"
-    r"\b(?:[A-Za-z]*\d[A-Za-z0-9_-]{8,})\b")
-
-
-def _public_interest_context(policy: dict | None) -> list[str]:
-    """Approved ``public_interests`` only, screened for private identifiers."""
-    if not isinstance(policy, dict):
-        return []
-    raw = policy.get("public_interests")
-    if not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    for value in raw:
-        text = str(value or "").strip()
-        if not text or len(text) > 160:
-            continue
-        if _PRIVATE_IDENTIFIER.search(text):
-            continue
-        if text not in out:
-            out.append(text)
-        if len(out) >= 10:
-            break
-    return out
-
-
-def _interest_context(results: list, policy: dict | None = None) -> list[str]:
+def _interest_context(results: list) -> list[str]:
     """Bounded, non-private context for public discovery.
 
     Only the user's OWN task titles and calendar titles are used (never raw mail
-    subjects or bodies), plus explicitly approved ``public_interests``. These
-    values are ephemeral DATA only: the inferred-goal privacy boundary
-    (structural always-on plus an optional semantic review) screens every
+    subjects or bodies). These values are ephemeral. The inferred-goal privacy
+    boundary (structural screening and an optional semantic review) screens every
     proposed concept before any public search query. Raw titles are never
     persisted, and no closed topic vocabulary is restored.
     """
@@ -141,13 +114,6 @@ def _interest_context(results: list, policy: dict | None = None) -> list[str]:
                 context.append(text[:160])
             if len(context) >= 20:
                 return context
-    # Approved interests extend the bounded context (never private connectors
-    # and never a fixed extra model call); duplicates are removed.
-    for text in _public_interest_context(policy):
-        if text not in context:
-            context.append(text)
-        if len(context) >= 24:
-            break
     return context
 
 
@@ -666,7 +632,7 @@ def _run_once(args: argparse.Namespace, *, evaluator=None, location_http=None) -
             # read a private connector or the local location context.
             if not getattr(args, "no_model", False):
                 private_context = _collect_private_context()
-            context = _interest_context(results, policy)
+            context = _interest_context(results)
         else:
             from .collectors import Budget, SourceResult, safe_source_error
             # Fair category budgets over one overall 60 s wallclock. Each
@@ -693,7 +659,7 @@ def _run_once(args: argparse.Namespace, *, evaluator=None, location_http=None) -
             # assistant-mediated snapshot) reaches the inferred-interest proposer
             # and its privacy boundary; the snapshot is screened exactly like the
             # titles so a copied identifier can never become a public search.
-            context = _interest_context(results, policy)
+            context = _interest_context(results)
             # Explicitly source-separated merge: task/calendar titles keep their
             # legacy proposer bound, accepted snapshot entries keep their own
             # 12/500 bound, and the proposer renders snapshot-first with reserved

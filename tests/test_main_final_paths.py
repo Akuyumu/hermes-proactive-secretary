@@ -444,15 +444,13 @@ class OnboardingAndDiscoveryTests(Workspace):
         self.assertNotIn("Bounded emitted-alert", (unrelated or {}).get("context", ""))
         self.assertNotIn("resp_abc", (unrelated or {}).get("context", ""))
 
-    def test_known_interests_drive_context_without_private_identifiers(self):
-        policy = {"public_interests": [
-            "marine biology", "mail me at person@example.test", "x" * 200,
-            "open source robotics"]}
-        context = pipeline_main._interest_context([], policy)
-        self.assertIn("marine biology", context)
-        self.assertIn("open source robotics", context)
-        self.assertFalse(any("person@" in item for item in context))
-        self.assertFalse(any(len(item) > 160 for item in context))
+    def test_live_observations_drive_bounded_context_without_mail(self):
+        context = pipeline_main._interest_context([
+            SourceResult("tasks:primary", "ok", items=[{"title": "marine biology"}, {"title": "x" * 200}]),
+            SourceResult("calendar:primary", "ok", items=[{"title": "open source robotics"}]),
+            SourceResult("mail:primary", "ok", items=[{"subject": "mail me at person@example.test"}]),
+        ])
+        self.assertEqual(context, ["marine biology", "x" * 160, "open source robotics"])
 
 
 class PackagingTests(Workspace):
@@ -653,7 +651,7 @@ class LastMilePreparationFactsTests(Workspace):
 
 
 class LastMileInterestsTests(Workspace):
-    def test_approved_interests_enter_real_planner_queries_and_cache(self):
+    def test_pinned_interests_enter_real_planner_queries_and_cache(self):
         from proactive_pilot import adaptive
         from proactive_pilot.planner import FakePlanner
         calls = []
@@ -664,8 +662,9 @@ class LastMileInterestsTests(Workspace):
                     "scope": "public", "semantic": True, "provenance": "model"}
 
         planner = FakePlanner(planner_factory)
-        policy = dict(DEFAULT_POLICY, adaptive_mode="active", feeds_enabled=True,
-                      public_interests=["marine biology", "mail me at a@b.test"])
+        from proactive_pilot.leases import record_owner_interest
+        record_owner_interest(self.store, goal="marine biology", reference="owner:keep")
+        policy = dict(DEFAULT_POLICY, adaptive_mode="active", feeds_enabled=True)
         first = adaptive.prepare_adaptive_plan(
             policy, SeededClock(T0.isoformat()), store=self.store, planner=planner, now=T0)
         self.assertEqual(first["origin"], "approved_interest")

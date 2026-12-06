@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import publicfeeds as _pf
+from .leases import LeaseSelection
 
 STATUS_FRESH = "verified-fresh"
 STATUS_CACHED = "verified-cached"
@@ -40,6 +41,7 @@ STATUS_UNSUPPORTED = "configured-unsupported"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_DISABLED = "disabled"
 STATUS_UNSCOPED = "enabled-unscoped"
+STATUS_LAPSED = "lapsed"
 
 _INTENTIONAL_MARKERS = (
     "transport gate", "intentional", "skipped", "not due", "not-due",
@@ -164,6 +166,8 @@ def _cache_state(rec: dict[str, Any], now: datetime, cadence: int) -> tuple[bool
         return False, True, "cache timestamp malformed"
     if parsed > now:
         return False, True, "cache timestamp is in the future"
+    if rec.get("seed") and _parse(rec.get("last_fetch_at"), now) is None:
+        return False, False, "no successful read recorded for this seed"
     if now - parsed > timedelta(minutes=max(1, int(cadence))):
         return False, False, "cache older than source cadence"
     items = rec.get("cache_items")
@@ -189,6 +193,7 @@ def ordinary_source_rows(
     now: datetime,
     stale_minutes: int,
     default_cadence: int = 60,
+    leases: LeaseSelection | None = None,
 ) -> list[dict[str, Any]]:
     """One truthful row per enabled ordinary registry source."""
     rows: list[dict[str, Any]] = []
@@ -196,7 +201,10 @@ def ordinary_source_rows(
     if not isinstance(sources, dict):
         return rows
     for sid, rec in sorted(sources.items()):
-        if not isinstance(rec, dict) or _inactive(rec):
+        if not isinstance(rec, dict):
+            continue
+        lapse = leases.source_lapse_reason(rec) if leases is not None else ""
+        if not lapse and _inactive(rec):
             continue
         name = f"feed:{rec.get('id') or sid}"
         record, health_malformed = _health_row(health, name)
@@ -213,7 +221,9 @@ def ordinary_source_rows(
         fresh = False
         reason = ""
 
-        if not cadence_ok or health_malformed or cache_malformed:
+        if lapse:
+            status, reason = STATUS_LAPSED, lapse
+        elif not cadence_ok or health_malformed or cache_malformed:
             status, fresh = STATUS_UNVERIFIED, False
             reason = cache_reason or "malformed source/cache/health record"
         else:
@@ -256,7 +266,7 @@ def ordinary_source_rows(
                     status, fresh = STATUS_UNVERIFIED, False
                     reason = stale_reason or failure_class or "transient failure without valid cache"
             elif observation == "success":
-                candidate = last_success or str(rec.get("cache_at") or "")
+                candidate = last_success or (str(rec["cache_at"]) if cache_valid else "")
                 if _age_ok(candidate, now, cadence):
                     status, fresh = STATUS_FRESH, True
                     last_success = candidate
@@ -278,6 +288,8 @@ def ordinary_source_rows(
                 reason = "cadence elapsed without a successful read"
             else:
                 status, fresh = STATUS_UNVERIFIED, False
+                if rec.get("seed"):
+                    reason = "no successful read recorded for this seed"
 
         if status == STATUS_CACHED:
             last_success = str(rec.get("cache_at") or last_success)
@@ -302,6 +314,7 @@ def adaptive_source_rows(
     *,
     now: datetime,
     stale_minutes: int,
+    lapsed_sources: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """One truthful row per adaptive coverage observation, preserving reasons.
 
@@ -329,7 +342,10 @@ def adaptive_source_rows(
             status = STATUS_UNVERIFIED
             fresh = False
             last_success = ""
-            if raw_status in _SUCCESS_STATUSES and reason_kind != "terminal" and _age_ok(
+            lapse = (lapsed_sources or {}).get(str(item.get("source_id") or ""))
+            if lapse:
+                status, error = STATUS_LAPSED, lapse
+            elif raw_status in _SUCCESS_STATUSES and reason_kind != "terminal" and _age_ok(
                     checked, now, stale_minutes):
                 if raw_status == "truncated" or error:
                     status = STATUS_CACHED
@@ -381,6 +397,8 @@ def aggregate(rows: list[dict[str, Any]]) -> str:
         return "unavailable"
     if unsupported:
         return "unsupported"
+    if all(r.get("status") == STATUS_LAPSED for r in rows):
+        return STATUS_LAPSED
     return "unknown"
 
 
@@ -390,6 +408,8 @@ def public_truth(
     *,
     registry: dict[str, Any] | None = None,
     adaptive: dict[str, Any] | None = None,
+    adaptive_registry: dict[str, Any] | None = None,
+    leases: LeaseSelection | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Return the truthful ``public`` capability entry.
@@ -409,7 +429,7 @@ def public_truth(
     stale = max(1, int(stale or 45))
     sources_cfg = config.get("sources") or {}
     enabled = bool(sources_cfg.get("public_feeds")) if isinstance(sources_cfg, dict) else False
-    scope = list(config.get("public_sources") or config.get("public_interests") or [])
+    scope = list(config.get("public_sources") or [])
     rows: list[dict[str, Any]] = []
 
     legacy = registry is None and adaptive is None
@@ -449,8 +469,18 @@ def public_truth(
         default_cadence = _safe_int(config.get("feed_cadence_minutes", 60), 60) or 60
         rows.extend(ordinary_source_rows(
             registry, health, now=now, stale_minutes=stale,
-            default_cadence=int(default_cadence)))
-    rows.extend(adaptive_source_rows(adaptive, now=now, stale_minutes=stale))
+            default_cadence=int(default_cadence), leases=leases))
+    lapsed_adaptive = {}
+    if leases is not None and isinstance(adaptive_registry, dict):
+        records = adaptive_registry.get("sources")
+        if isinstance(records, dict):
+            lapsed_adaptive = {
+                str(rec.get("id") or sid): reason
+                for sid, rec in records.items()
+                if isinstance(rec, dict) and (reason := leases.source_lapse_reason(rec))
+            }
+    rows.extend(adaptive_source_rows(adaptive, now=now, stale_minutes=stale,
+                                    lapsed_sources=lapsed_adaptive))
     configured = bool((enabled and scope) or rows)
     coverage = aggregate(rows)
     healthy = [r for r in rows if r.get("healthy")]
@@ -462,21 +492,24 @@ def public_truth(
     )
     verified = bool(healthy)
     fresh = any(r.get("status") == STATUS_FRESH for r in rows)
-    if not configured:
+    if enabled and not scope and not rows:
+        status = STATUS_UNSCOPED
+        remedy = "No explicit public sources or watches are configured."
+    elif not configured:
         status = STATUS_DISABLED
         remedy = "Enable this source in the same native/CLI configuration when wanted."
-    elif not scope and not rows:
-        status = STATUS_UNSCOPED
-        remedy = "Add an explicit account/source scope; installed binaries are not coverage."
     elif coverage == "partial":
         status = STATUS_PARTIAL
-        remedy = "Some public sources are failing or unsupported; healthy sources continue."
+        remedy = "Some public sources lack current verified coverage."
     elif coverage == "unavailable":
         status = STATUS_FAILING
         remedy = "Every configured public source is currently unreadable; review source health."
     elif coverage == "unsupported":
         status = STATUS_UNSUPPORTED
         remedy = "The configured public route is unsupported; no automatic expansion is allowed."
+    elif coverage == STATUS_LAPSED:
+        status = STATUS_LAPSED
+        remedy = "All recorded public sources have lapsed."
     elif coverage == "unknown":
         status = STATUS_UNVERIFIED
         remedy = "No successful public read recorded yet; run a check after authorising access."
@@ -490,7 +523,8 @@ def public_truth(
     return {
         "available": True, "configured": configured, "authorized": bool(scope or rows),
         "verified": verified, "fresh": fresh,
-        "freshness": ("fresh" if fresh else "stale" if failing else "cached" if healthy else "not-configured"),
+        "freshness": ("fresh" if fresh else "stale" if failing else "cached" if healthy
+                      else STATUS_LAPSED if coverage == STATUS_LAPSED else "not-configured"),
         "last_success_at": last_success, "status": status, "remedy": remedy,
         "coverage": coverage, "sources": rows, "source_count": len(rows),
         "healthy_count": len(healthy), "degraded_count": len(failing),

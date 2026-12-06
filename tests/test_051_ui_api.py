@@ -214,7 +214,8 @@ class SettingsApiTests(_ApiBase):
         self.assertEqual(read.status_code, 200, read.text)
         payload = read.json()
         self.assertEqual(payload["values"]["timezone"], "Europe/London")
-        self.assertEqual(payload["values"]["public_interests"], ["local transit"])
+        self.assertNotIn("public_interests", payload["values"])
+        self.assertEqual(payload["discovery"]["mode"], "active")
         revision = payload["revision"]
 
         update = self.client.post("/settings", json={
@@ -267,14 +268,14 @@ class SettingsApiTests(_ApiBase):
     def test_permission_expansion_is_previewed_and_requires_explicit_ack(self):
         config = self.h.ctx.settings["user_config"]
         config["sources"]["mail"] = False
-        config["public_interests"] = ["keep"]
+        self.assertTrue(config["public_sources"])
         self.h.ctx.settings["user_config"] = config
         revision = self.client.get("/settings").json()["revision"]
         before = self.h.snapshot()
 
         preview = self.client.post("/settings/preview", json={
             "revision": revision,
-            "values": {"mail_enabled": True, "public_interests": []}
+            "values": {"mail_enabled": True, "public_sources": []}
         })
         self.assertEqual(preview.status_code, 200, preview.text)
         plan = preview.json()
@@ -286,7 +287,7 @@ class SettingsApiTests(_ApiBase):
 
         refused = self.client.post("/settings", json={
             "revision": revision,
-            "values": {"mail_enabled": True, "public_interests": []}
+            "values": {"mail_enabled": True, "public_sources": []}
         })
         self.assertEqual(refused.status_code, 409, refused.text)
         self.assertEqual(refused.json()["error"], "permission_confirmation_required")
@@ -294,14 +295,14 @@ class SettingsApiTests(_ApiBase):
 
         result = self.client.post("/settings", json={
             "revision": revision,
-            "values": {"mail_enabled": True, "public_interests": []},
+            "values": {"mail_enabled": True, "public_sources": []},
             "acknowledged_expanding": plan["expanding"]
         })
         self.assertEqual(result.status_code, 200, result.text)
         payload = result.json()
         self.assertIn("mail_enabled", payload["expanding"])
         self.assertTrue(payload["explanation"])
-        self.assertEqual(payload["values"]["public_interests"], [])
+        self.assertEqual(payload["values"]["public_sources"], [])
 
     def test_preparation_mode_preview_write_round_trip_and_review_only_not_flagged(self):
         values = self.client.get("/settings").json()["values"]
@@ -561,6 +562,12 @@ globalThis.__status = {
     onboarding: { status: 'in_progress', label: 'Setup in progress' },
     config: { present: true, source: 'native', error: '' },
     permissions: { needs_reconfirmation: true, paused: false, reading_enabled: false },
+    discovery: {
+      mode: 'shadow',
+      leases: { pinned: 3, active: 4, lapsed: 1 },
+      lapsed_sources: [{ id: 'expired', goal: 'Coastal forecasts', reason: 'lease expired' }],
+      recent_searches: [{ at: '2026-12-01T00:00:00+00:00', query: 'public transit updates' }]
+    },
     sources: {
       mail: { status: 'fresh', scope_count: 1, remedy: '' },
       calendar: { status: 'stale', scope_count: 1, remedy: '' },
@@ -578,6 +585,7 @@ globalThis.__status = {
 
 const texts = []
 const buttons = []
+const inputs = []
 const visited = new Set()
 function walk(node) {
   if (node == null || node === false) return
@@ -593,6 +601,7 @@ function walk(node) {
   }
   const props = node.props || {}
   if (node.type === 'button' && typeof props.children === 'string') buttons.push(props.children)
+  if (node.type === 'input') inputs.push(props['aria-label'])
   walk(props.children)
 }
 
@@ -632,6 +641,10 @@ const output = {
   triggerPresent: buttons.includes('Trigger onboarding'),
   resetPresent: buttons.includes('Reset and onboard'),
   settingsEditable: texts.includes('Edit settings') && buttons.includes('Save settings'),
+  discoveryVisible: ['Discovery mode', 'shadow', 'Pinned interests', '3', '4 active, 1 lapsed',
+    'Coastal forecasts', 'Lapsed · lease expired', 'public transit updates',
+    '2026-12-01T00:00:00+00:00'].every(value => texts.includes(value)),
+  discoveryInputs: inputs.filter(label => /discovery|topic/i.test(label || '')),
   rawJsonPrimary: texts.some(value => /raw json/i.test(value)),
   triggerIsHandler: Boolean(trigger && typeof trigger.onClick === 'function')
 }
@@ -652,6 +665,8 @@ console.log(JSON.stringify(output))
         self.assertTrue(result["triggerPresent"])
         self.assertTrue(result["resetPresent"])
         self.assertTrue(result["settingsEditable"])
+        self.assertTrue(result["discoveryVisible"])
+        self.assertEqual(result["discoveryInputs"], [])
         self.assertFalse(result["rawJsonPrimary"])
         self.assertTrue(result["triggerIsHandler"])
 

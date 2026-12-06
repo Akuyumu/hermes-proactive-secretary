@@ -22,6 +22,9 @@ const SOURCE_LABEL = {
   unavailable: 'Unavailable',
   unverified: 'Not verified',
   stale: 'Stale',
+  cached: 'Cached',
+  partial: 'Partial',
+  lapsed: 'Lapsed',
   fresh: 'Fresh'
 }
 
@@ -80,6 +83,9 @@ function sourceDescription(row) {
   if (row && row.status === 'unavailable') return `${text(row.remedy, 'The connector is unavailable on this machine.')} ${scope}.`
   if (row && row.status === 'unconfigured') return `Enabled, but ${scope}.`
   if (row && row.status === 'fresh') return `A recent read succeeded. ${scope}.`
+  if (row && row.status === 'cached') return 'Recent successful reads are available from cache.'
+  if (row && row.status === 'partial') return 'Some public sources have recent successful reads.'
+  if (row && row.status === 'lapsed') return text(row.remedy, 'Source leases have lapsed.')
   if (row && row.status === 'stale') return `The last successful read is stale. ${scope}.`
   return `No successful read is recorded yet. ${scope}.`
 }
@@ -388,7 +394,7 @@ function AdvancedPage({ ctx }) {
 }
 
 
-const LIST_FIELDS = ['public_interests', 'preparation_scopes']
+const LIST_FIELDS = ['preparation_scopes']
 
 function asList(value) {
   if (Array.isArray(value)) return value
@@ -456,6 +462,7 @@ function SettingsEditor({ ctx, statusQuery }) {
   })
   const data = settingsQuery.data || {}
   const values = draft ? draft.values : data.values || {}
+  const discovery = data.discovery || {}
   const disabled = settingsQuery.isLoading || Boolean(settingsQuery.error)
 
   const [cadenceBusy, setCadenceBusy] = useState(false)
@@ -734,15 +741,38 @@ function SettingsEditor({ ctx, statusQuery }) {
           switchField('calendar_enabled', 'Check calendar', 'Only after an account is separately connected and scoped.'),
           switchField('tasks_enabled', 'Check tasks', 'Only after a list is separately connected and scoped.'),
           switchField('public_feeds', 'Allow public-source checks', 'Reads only the public sources you listed; it adds no sources by itself.'),
-          switchField('obligations', 'Check mail for due payments and orders', 'Uses accounts you already connected.'),
-          textField('public_interests', 'Public topics you care about', 'Comma-separated plain topics. Empty stays empty.', 'list')
+          switchField('obligations', 'Check mail for due payments and orders', 'Uses accounts you already connected.')
+        ]
+      }),
+      jsxs('section', {
+        className: 'space-y-1',
+        children: [
+          jsx('h4', { className: 'font-medium', children: 'Discovery' }),
+          jsx(ListRow, { title: 'Discovery mode', description: discovery.mode || 'Unavailable' }),
+          jsx(ListRow, { title: 'Pinned interests', description: discovery.leases ? String(discovery.leases.pinned) : 'Unavailable' }),
+          jsx(ListRow, {
+            title: 'Source leases',
+            description: discovery.leases ? `${discovery.leases.active} active, ${discovery.leases.lapsed} lapsed` : 'Unavailable'
+          }),
+          ...(discovery.lapsed_sources || []).map(source => jsx(ListRow, {
+            title: source.goal,
+            description: `Lapsed · ${source.reason}`
+          }, source.id)),
+          jsx('h5', { className: 'font-medium', children: 'Recent searches' }),
+          Array.isArray(discovery.recent_searches)
+            ? (discovery.recent_searches.length
+                ? discovery.recent_searches.map(({ at, query }, index) => jsx(ListRow, {
+                    title: query,
+                    description: at
+                  }, `${at}-${index}`))
+                : jsx('p', { children: 'No searches recorded.' }))
+            : jsx('p', { children: 'Search history unavailable.' })
         ]
       }),
       jsxs('section', {
         className: 'space-y-1',
         children: [
           jsx('h4', { className: 'font-medium', children: 'Advanced' }),
-          textField('discovery_mode', 'Public discovery (disabled, shadow or active)', 'Only public sources and topics are used.', 'text'),
           switchField('discovery_privacy_review', 'Extra privacy review for discovery', 'An optional semantic check, not a permission.'),
           switchField('discovery_inferred_goals', 'Allow guessed public goals', 'Inferred goals never become a standing permission.'),
           textField('collector_budget_seconds', 'Collection time limit (seconds)', 'Bound on one collection run.', 'number'),

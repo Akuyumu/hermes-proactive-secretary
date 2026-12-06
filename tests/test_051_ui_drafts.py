@@ -134,7 +134,6 @@ const baseValues = {
   tasks_enabled: false,
   public_feeds: false,
   obligations: false,
-  public_interests: ['alpha'],
   discovery_mode: 'disabled',
   discovery_privacy_review: false,
   discovery_inferred_goals: false,
@@ -171,7 +170,7 @@ function staleError() {
 }
 
 function ensureTypedLists(values) {
-  for (const key of ['public_interests', 'preparation_scopes', 'public_sources']) {
+  for (const key of ['preparation_scopes', 'public_sources']) {
     if (key in values && !Array.isArray(values[key])) {
       throw new Error(JSON.stringify({ message: key + ' must be a list.' }))
     }
@@ -179,7 +178,7 @@ function ensureTypedLists(values) {
 }
 
 function expands(key, before, after) {
-  if (key === 'public_interests' || key === 'preparation_scopes') {
+  if (key === 'preparation_scopes') {
     const prior = new Set((before || []).map(item => JSON.stringify(item)))
     return (after || []).some(item => !prior.has(JSON.stringify(item)))
   }
@@ -206,7 +205,7 @@ const ctx = {
       if (body.revision !== server.revision) throw staleError()
       ensureTypedLists(body.values || {})
       const expanding = []
-      for (const key of ['public_interests', 'preparation_scopes']) {
+      for (const key of ['preparation_scopes']) {
         if (key in (body.values || {}) && expands(key, server.values[key], body.values[key])) {
           expanding.push(key)
         }
@@ -348,25 +347,25 @@ async function staleRefetchScenario() {
 }
 
 async function listScenario() {
-  change('Public topics you care about', 'one,')
-  const afterComma = input('Public topics you care about').props.value
-  change('Public topics you care about', 'one, two')
-  const afterSecond = input('Public topics you care about').props.value
-  change('Public topics you care about', 'one, two, three')
-  const afterPaste = input('Public topics you care about').props.value
+  change('What preparation may read', 'one,')
+  const afterComma = input('What preparation may read').props.value
+  change('What preparation may read', 'one, two')
+  const afterSecond = input('What preparation may read').props.value
+  change('What preparation may read', 'one, two, three')
+  const afterPaste = input('What preparation may read').props.value
 
   await click('Save settings')
   const preview = calls.filter(call => call.path === '/settings/preview').pop()
   const confirmPresent = Boolean(button('Confirm and save'))
   await click('Confirm and save')
-  const interestWrite = writes[0] || null
-  const savedText = input('Public topics you care about').props.value
+  const listWrite = writes[0] || null
+  const savedText = input('What preparation may read').props.value
 
-  change('Public topics you care about', '')
-  const emptyDraft = input('Public topics you care about').props.value
+  change('What preparation may read', '')
+  const emptyDraft = input('What preparation may read').props.value
   await click('Save settings')
   const emptyWrite = writes[1] || null
-  const emptySavedText = input('Public topics you care about').props.value
+  const emptySavedText = input('What preparation may read').props.value
 
   change('What preparation may read', 'conversation,')
   const scopeAfterComma = input('What preparation may read').props.value
@@ -389,10 +388,10 @@ async function listScenario() {
     afterComma,
     afterSecond,
     afterPaste,
-    previewValue: preview && preview.body.values.public_interests,
+    previewValue: preview && preview.body.values.preparation_scopes,
     previewRevision: preview && preview.body.revision,
     confirmPresent,
-    interestWrite,
+    listWrite,
     savedText,
     emptyDraft,
     emptyWrite,
@@ -478,13 +477,13 @@ class DraftStateInteractionTests(unittest.TestCase):
         self.assertEqual(result["previewValue"], ["one", "two", "three"])
         self.assertEqual(result["previewRevision"], "rev-1")
         self.assertTrue(result["confirmPresent"])
-        self.assertEqual(result["interestWrite"]["revision"], "rev-1")
-        self.assertEqual(result["interestWrite"]["values"]["public_interests"],
+        self.assertEqual(result["listWrite"]["revision"], "rev-1")
+        self.assertEqual(result["listWrite"]["values"]["preparation_scopes"],
                          ["one", "two", "three"])
         self.assertEqual(result["savedText"], "one, two, three")
 
         self.assertEqual(result["emptyDraft"], "")
-        self.assertEqual(result["emptyWrite"]["values"]["public_interests"], [])
+        self.assertEqual(result["emptyWrite"]["values"]["preparation_scopes"], [])
         self.assertEqual(result["emptySavedText"], "")
 
         self.assertEqual(result["scopeAfterComma"], "conversation,")

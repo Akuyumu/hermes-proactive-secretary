@@ -103,12 +103,21 @@ class FeedbackResponsiveInterestTests(unittest.TestCase):
             self.assertEqual(resumed["status"], "prepared")
 
     def test_private_looking_interest_is_never_a_public_query(self):
-        from proactive_pilot.adaptive import approved_interest_targets
+        from proactive_pilot import leases, legacy_topics
 
-        policy = _policy(public_interests=[
-            "alex@example.com private inbox", "quantum networking",
-            "call +65 9123 4567"])
-        self.assertEqual(approved_interest_targets(policy), ["quantum networking"])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            legacy_topics.migrate_topics(store, config={"public_interests": [
+                "alex@example.com private inbox", "quantum networking",
+                "call +65 9123 4567",
+            ]})
+            selection = leases.LeaseSelection(store, NOW)
+            self.assertEqual(selection.pinned_interests, ["quantum networking"])
+            plan = prepare_adaptive_plan(_policy(adaptive_mode="active"), store.clock,
+                                         store=store, now=NOW)
+            self.assertEqual(plan["watch"]["public_topic"], "quantum networking")
+            self.assertNotIn("alex@example.com", str(plan["plan"]))
+            self.assertNotIn("9123", str(plan["plan"]))
 
     def test_paused_collection_reads_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+from collections import deque
+from datetime import datetime
 from uuid import uuid4
 
 from .discovery import DiscoveryRejected, adoption_url, vet_discovered_url
@@ -100,6 +102,27 @@ def journaled_urls(store, receipt: str) -> set[str]:
     except FileNotFoundError:
         pass
     return set()
+
+
+def recent_searches(store, *, limit: int = 5) -> list[dict[str, str]]:
+    """Project the newest search times and public queries without result data."""
+    recent = deque(maxlen=limit)
+    try:
+        with open(store.root / JOURNAL_NAME, encoding="utf-8", opener=_journal_opener) as journal:
+            fcntl.flock(journal, fcntl.LOCK_SH)
+            for line in journal:
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or row.get("outcome") != "pending":
+                        continue
+                    at = datetime.fromisoformat(row["at"]).isoformat()
+                    query = prepare_query(row["query"], purpose="status")
+                except (KeyError, TypeError, ValueError):
+                    continue
+                recent.append({"at": at, "query": query})
+    except FileNotFoundError:
+        pass
+    return list(reversed(recent))
 
 
 def record_public_read(store, *, route: str, urls) -> str | None:

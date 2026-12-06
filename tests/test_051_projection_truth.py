@@ -109,7 +109,6 @@ def _configured(*, enabled=True, scoped=True):
         "lists": ["Synthetic Tasks"] if scoped else [],
         "adapter": "tasks",
     }
-    config["public_interests"] = ["synthetic interest"] if scoped else []
     config["public_sources"] = ([{"kind": "feed", "url": "https://example.test/feed"}]
                                 if scoped else [])
     config["adaptive"] = {
@@ -254,7 +253,7 @@ class CapabilityTruthTests(_Base):
                     "calendar": {"last_success_at": now},
                     "tasks": {"last_success_at": now},
                     "obligation": {"last_success_at": now},
-                    "feed:synthetic": {"last_success_at": now},
+                    "feed:synthetic": {"last_success_at": now, "last_observation_kind": "success"},
                 },
             },
         }
@@ -276,7 +275,11 @@ class CapabilityTruthTests(_Base):
             return self._run_registered(["status", "--json"])
 
     def test_status_truth_uses_the_validated_nested_config_owner(self):
-        _write_json(paths.user_config_path(), _configured())
+        config = _configured()
+        _write_json(paths.user_config_path(), config)
+        _write_json(paths.state_dir() / "public_registry.json", {"sources": {
+            "synthetic": {"id": "synthetic", **config["public_sources"][0]},
+        }})
         ctx = FormCtx()
         rc, payload = self._status(ctx)
         self.assertEqual(rc, 0, payload)

@@ -242,6 +242,9 @@ class MigrationAndParserTests(unittest.TestCase):
                   "gws_calendar_enabled": True}
         config, report = U.migrate_legacy(legacy)
         overrides = U.policy_overrides(U.validate_config(json.loads(json.dumps(config))))
+        legacy.pop("public_interests")
+        self.assertNotIn("public_interests", overrides)
+        self.assertNotIn("public_interests", report["retained_effective_fields"])
         for key, value in legacy.items():
             self.assertEqual(overrides[key], value, key)
         self.assertEqual(report["source_mappings"]["mail"]["aliases"], {"work": "mail"})

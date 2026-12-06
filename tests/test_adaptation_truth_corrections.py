@@ -176,7 +176,7 @@ class TruthCorrections(unittest.TestCase):
         self.assertEqual(T.aggregate(rows), "partial")
 
     def test_public_truth_mixed_registry_is_partial(self):
-        config = {"sources": {"public_feeds": True}, "public_interests": ["x"]}
+        config = {"sources": {"public_feeds": True}, "public_sources": [{"kind": "rss", "url": "https://example.test/feed"}]}
         registry = {"sources": {
             "a": {"id": "a", "cache_at": iso(5), "cache_items": []},
             "b": {"id": "b", "stale_reason": "timeout"},
@@ -187,7 +187,7 @@ class TruthCorrections(unittest.TestCase):
         self.assertFalse(result["fresh"])
 
     def test_legacy_public_truth_rejects_future_success(self):
-        config = {"sources": {"public_feeds": True}, "public_interests": ["x"]}
+        config = {"sources": {"public_feeds": True}, "public_sources": [{"kind": "rss", "url": "https://example.test/feed"}]}
         state = {"source_health": {"sources": {
             "feed:a": {"last_success_at": iso(-60)},
         }}}

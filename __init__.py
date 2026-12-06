@@ -92,13 +92,10 @@ def register(ctx) -> None:
     try:
         from . import paths
         from proactive_pilot.clock import Clock
-        from proactive_pilot.legacy_topics import effective_topics, migrate_topics
-        from proactive_pilot.state import StateStore
-        from proactive_pilot.userconfig import read_legacy_topic_settings
+        from proactive_pilot.legacy_topics import migrate_settings
 
-        config = read_legacy_topic_settings(paths.user_config_path(), native=ctx)
-        if effective_topics(config):
-            migrate_topics(StateStore(paths.state_dir(), Clock()), config=config)
+        migrate_settings(native=ctx, path=paths.user_config_path(),
+                         state_dir=paths.state_dir(), clock=Clock())
     except Exception as exc:  # noqa: BLE001 - migration must never block load
         print(f"proactive-secretary: legacy topics migration failed ({type(exc).__name__})",
               file=sys.stderr)

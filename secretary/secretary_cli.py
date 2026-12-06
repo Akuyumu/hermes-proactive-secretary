@@ -367,13 +367,15 @@ def _project_native_settings(config: dict[str, Any], *, reason: str = "configure
 
 def _same_config_file(path: Path, payload: dict[str, Any]) -> bool:
     """True when the target already contains exactly this logical config."""
+    from proactive_pilot.legacy_topics import preserve_unmigrated_settings
+
     try:
         existing = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     clean = {key: value for key, value in payload.items()
              if not str(key).startswith("_")}
-    return existing == clean
+    return existing == preserve_unmigrated_settings(existing, clean)
 
 
 def _native_projection_changes(config: dict[str, Any]) -> dict[str, Any]:
@@ -460,7 +462,9 @@ def _freshness(last_success: str, now: Any, stale_minutes: int) -> tuple[bool, s
 
 def _capability_truth(config: dict[str, Any], state: dict[str, Any],
                       public_registry: dict[str, Any] | None = None,
-                      adaptive_coverage: dict[str, Any] | None = None) -> dict[str, Any]:
+                      adaptive_coverage: dict[str, Any] | None = None,
+                      adaptive_registry: dict[str, Any] | None = None,
+                      leases: Any = None) -> dict[str, Any]:
     """Separate installed/available from enabled/authorized/verified/fresh.
 
     Public truth is evaluated per configured source when the runtime registry /
@@ -516,15 +520,16 @@ def _capability_truth(config: dict[str, Any], state: dict[str, Any],
     calendars = (config.get("calendar") or {}).get("calendars") or []
     tasks = (config.get("tasks") or {}).get("accounts") or []
     lists = (config.get("tasks") or {}).get("lists") or []
-    public_scope = (config.get("public_sources") or config.get("public_interests") or [])
+    public_scope = config.get("public_sources") or []
     try:
         from proactive_pilot.source_truth import public_truth
         public_entry = public_truth(
-            config, state, registry=public_registry, adaptive=adaptive_coverage, now=now)
+            config, state, registry=public_registry, adaptive=adaptive_coverage,
+            adaptive_registry=adaptive_registry, leases=leases, now=now)
     except Exception:  # noqa: BLE001 - preserve the legacy truth if the helper fails
         public_entry = status("public", True, bool(sources.get("public_feeds")),
                              list(public_scope),
-                             "Add explicit public interests/sources; empty means none.",
+                             "Add an explicit public source.",
                              prefixes=("feed:",))
     return {
         "mail": status("mail", shutil.which("himalaya") is not None,
@@ -578,7 +583,10 @@ def detect_capabilities() -> dict[str, Any]:
     truth: dict[str, Any] = {}
     try:
         loaded, effective = _effective_config_and_policy()
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
         from proactive_pilot import routed_retrieval
+        from proactive_pilot.leases import LeaseSelection
         # The flat policy drives routed retrieval, but capability truth needs the
         # validated nested configuration (sources/mail/calendar/tasks) from the
         # same canonical owner. Passing the flat policy made every configured
@@ -587,9 +595,12 @@ def detect_capabilities() -> dict[str, Any]:
         state = _read_json(paths.state_dir() / "notify_state.json")
         public_registry = _read_json(paths.state_dir() / "public_registry.json")
         adaptive_coverage = _read_json(paths.state_dir() / "adaptive_coverage.json")
+        adaptive_registry = _read_json(paths.state_dir() / "adaptive_registry.json")
+        leases = LeaseSelection(SimpleNamespace(root=paths.state_dir()), datetime.now(timezone.utc))
         truth = _capability_truth(loaded.config, state,
-                                  public_registry=public_registry or None,
-                                  adaptive_coverage=adaptive_coverage or None)
+                                  public_registry=public_registry,
+                                  adaptive_coverage=adaptive_coverage,
+                                  adaptive_registry=adaptive_registry, leases=leases)
         # Availability is not coverage: only an enabled AND explicitly scoped
         # private source counts as more than public-only capability.
         private_configured = any(
@@ -2018,12 +2029,15 @@ def _config_path(args: argparse.Namespace) -> Path:
 
 def _write_user_config(path: Path, payload: dict[str, Any], force: bool) -> str:
     import json as _json
+    from proactive_pilot.legacy_topics import preserve_unmigrated_file_settings
+
     if path.exists() and path.read_text(encoding="utf-8").strip() and not force:
         return "kept"
     # Never persist internal/derived keys (``_warnings``, ``_explicit_version``):
     # they are caller-facing diagnostics, and writing them makes every later load
     # warn about an unknown config key.
     payload = {key: value for key, value in payload.items() if not str(key).startswith("_")}
+    payload = preserve_unmigrated_file_settings(path, payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with contextlib.suppress(OSError):

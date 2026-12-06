@@ -150,14 +150,6 @@ config_schema:
       connected and scoped. It does not connect an account or grant access.
       Off keeps tasks unread.
     default: false
-  public_interests:
-    type: array
-    title: Public topics you care about
-    description: >-
-      Plain topic names used for public discovery. An empty list means none.
-      These are not permissions and never open a private account. Clearing
-      the list stays cleared.
-    default: []
   public_sources:
     type: array
     title: Public pages or feeds to read
@@ -172,8 +164,8 @@ config_schema:
     title: Public discovery
     description: >-
       Choose disabled, shadow (prepare but do not act) or active. It stays
-      disabled unless you choose otherwise. Discovery only uses the public
-      sources and topics above; it does not widen private access.
+      disabled unless you choose otherwise. Discovery searches public sources
+      using watches and pinned interests.
     choices:
       - disabled
       - shadow

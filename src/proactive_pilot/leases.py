@@ -252,7 +252,7 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
             raise LeaseError("only explicit owner controls can lapse a pin")
         if prior["status"] == "lapsed":
             return prior
-        return {**prior, "status": "lapsed", "judgement": judgement}
+        return {**prior, "status": "lapsed", "judgement": judgement, "lapse_reason": judgement}
     if action not in {"grant", "renew", "revive"}:
         raise LeaseError("unknown lease action")
     if goal.casefold() in data["withdrawals"]:
@@ -429,6 +429,14 @@ def lease_state(store, *, now=None) -> dict:
     for record in data["leases"].values():
         active = _active(record, now)
         record["status"] = "active" if active else "lapsed"
+        if not active and not record.get("lapse_reason"):
+            if record.get("dismissed_by"):
+                reason = "dismissed by owner"
+            elif _timestamp(record["deadline"]) <= now:
+                reason = "lease expired"
+            else:
+                reason = record.get("judgement") or "lease lapsed"
+            record["lapse_reason"] = reason
         counts[record["status"]] += 1
         counts["pinned"] += active and record["origin"] == "owner"
     return {"revision": data["revision"], **counts, "leases": data["leases"]}
@@ -447,6 +455,9 @@ class LeaseSelection:
         self.pins: dict[str, bool] = {}
         self.goal_urls: dict[str, set[str]] = {}
         self.adopted_sources: dict[str, dict] = {}
+        self.pinned_interests: list[str] = []
+        self._url_lapses: dict[str, str] = {}
+        self._pin_lapses: dict[str, str] = {}
         records = lease_state(store, now=now)["leases"] if store is not None else {}
         for record in records.values():
             goal = record["goal"].casefold()
@@ -459,6 +470,11 @@ class LeaseSelection:
                 self.goal_urls.setdefault(goal, set()).add(url)
                 if active and record.get("adoption_run"):
                     self.adopted_sources[url] = record
+            elif active and record["origin"] == "owner":
+                self.pinned_interests.append(record["goal"])
+            if not active:
+                lapses = self._url_lapses if url else self._pin_lapses
+                lapses[key] = record["lapse_reason"]
 
     def goal_key(self, topic) -> str:
         if self.goals:
@@ -479,6 +495,13 @@ class LeaseSelection:
         if status is not None:
             return status
         return self.pins.get(record.get("lease_goal"))
+
+    def source_lapse_reason(self, record: dict) -> str:
+        if self.source_status(record) is not False:
+            return ""
+        if record.get("url") in self.urls:
+            return self._url_lapses[record["url"]]
+        return self._pin_lapses[record["lease_goal"]]
 
     def source_eligible(self, record: dict) -> bool:
         active = self.urls.get(record.get("url"))
