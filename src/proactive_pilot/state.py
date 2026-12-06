@@ -15,7 +15,7 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 from .clock import Clock
 
@@ -68,9 +68,7 @@ def file_lock(path: Path) -> Iterator[bool]:
         os.close(fd)
 
 
-def _atomic_write(path: Path, payload: dict[str, Any], *,
-                  before_replace: Callable[[], bool] | None = None) -> bool:
-    """Stage the payload and replace the target if the optional check passes."""
+def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
     _refuse_symlink(path)
     _refuse_symlink(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,16 +81,31 @@ def _atomic_write(path: Path, payload: dict[str, Any], *,
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
-        if before_replace is not None and not before_replace():
-            return False
         os.replace(tmp, path)
-        return True
     finally:
         if os.path.exists(tmp):
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def remove_if_unchanged(path, expected_fingerprint, *, lock, read_for_removal=None) -> str:
+    """Remove settings under the writer's lock, or defer if none is shared.
+
+    The reader returns the current fingerprint and a removal callback based on
+    that same read. The lock covers both the read and the callback.
+    """
+    if lock is None:
+        return "cleanup_deferred"
+    with lock as acquired:
+        if acquired is False:
+            return "cleanup_deferred"
+        fingerprint, remove = read_for_removal(path)
+        if fingerprint != expected_fingerprint:
+            return "stale"
+        remove()
+    return "removed"
 
 
 class StateStore:

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from . import leases
 from .discovery_search import SearchInputError, _journal_opener
-from .state import StateStore, _atomic_write
+from .state import StateStore, remove_if_unchanged
 from .userconfig import (
     ConfigError, NATIVE_SETTINGS_KEY, _classify_native, _native_getter, _UNSET,
 )
@@ -27,9 +27,9 @@ JOURNAL_NAME = "legacy-topics-migration.jsonl"
 MIGRATION_ID = "legacy-topics-v1"
 MIGRATION_PIN_CAP = 12
 _JUDGEMENT = "migrated from legacy topics"
-_MISSING = object()
 _ACCOUNTED = {"pinned", "duplicate", "already_recorded", "invalid_label", "pin_cap_reached", "shadowed"}
 _JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
+_PRECEDENCE_FIELDS = ("input_source", "effective_source", "effective_input_path")
 
 
 def _serialise(value):
@@ -39,6 +39,10 @@ def _serialise(value):
 
 def _fingerprint(serialised):
     return hashlib.sha256(serialised.encode("utf-8")).hexdigest()
+
+
+def _precedence(row):
+    return tuple(row.get(key) for key in _PRECEDENCE_FIELDS)
 
 
 def _field_serialised(document):
@@ -79,12 +83,19 @@ def _topic_values(value):
 @dataclass(frozen=True)
 class _Input:
     input_path: str
+    source: str
     provenance: str
     serialised: str
 
     @property
     def identity(self):
         return self.input_path, _fingerprint(self.serialised)
+
+    def scope(self, effective, at):
+        input_path, fingerprint = self.identity
+        return {"input_path": input_path, "input_fingerprint": fingerprint,
+                "input_source": self.source, "effective_source": effective.source,
+                "effective_input_path": effective.input_path, "at": at}
 
     def entries(self):
         return [{"topic": topic, "provenance": self.provenance}
@@ -101,13 +112,13 @@ def _native_blob(value):
 def _native_inputs(settings, prefix):
     inputs = []
     if _FIELD in settings:
-        inputs.append(_Input(prefix + _FIELD, _FIELD, _serialise(settings[_FIELD])))
+        inputs.append(_Input(prefix + _FIELD, "native", _FIELD, _serialise(settings[_FIELD])))
     raw = settings.get(NATIVE_SETTINGS_KEY, _UNSET)
     blob = _native_blob(raw)
     if _FIELD in blob:
         serialised = _field_serialised(raw.strip()) if isinstance(raw, str) else _serialise(blob[_FIELD])
         inputs.append(_Input(prefix + f"{NATIVE_SETTINGS_KEY}.{_FIELD}",
-                             NATIVE_SETTINGS_KEY, serialised))
+                             "native", NATIVE_SETTINGS_KEY, serialised))
     return inputs
 
 
@@ -136,6 +147,13 @@ def _host_sections(native, path, raw):
             yield f"{path.absolute()}#{key_path}", key_path, settings
 
 
+def _host_inputs(sections):
+    inputs = [item for prefix, _, settings in sections for item in _native_inputs(settings, prefix)]
+    # The host consults both sections for a flat key before the opaque blob.
+    inputs.sort(key=lambda item: item.provenance == NATIVE_SETTINGS_KEY)
+    return inputs
+
+
 def _adapter_settings(getter):
     if getter is None:
         return {}
@@ -147,7 +165,7 @@ def _adapter_settings(getter):
     return settings
 
 
-def _read_file_topics(path):
+def _read_file_topics(path, source):
     try:
         raw = path.read_bytes()
         document = raw.decode("utf-8")
@@ -160,8 +178,7 @@ def _read_file_topics(path):
         raise ConfigError(f"cannot read legacy topics from {path}: {exc}") from exc
     if not isinstance(blob, dict) or _FIELD not in blob:
         return None
-    item = _Input(str(path.absolute()), path.name, _field_serialised(document))
-    return item, blob, raw
+    return _Input(str(path.absolute()), source, path.name, _field_serialised(document))
 
 
 def _read_settings(path, native, policy_path):
@@ -173,85 +190,59 @@ def _read_settings(path, native, policy_path):
         from hermes_cli import config as host_config
 
         raw = host_config.read_user_config_raw(host_path)
-        inputs = [item for prefix, _, settings in _host_sections(native, host_path, raw)
-                  for item in _native_inputs(settings, prefix)]
-        # The host consults both sections for a flat key before the opaque blob.
-        inputs.sort(key=lambda item: item.provenance == NATIVE_SETTINGS_KEY)
+        inputs = _host_inputs(_host_sections(native, host_path, raw))
 
     for candidate in dict.fromkeys((path, policy_path)):
-        saved = _read_file_topics(candidate)
-        if saved is not None:
-            item, _, _ = saved
+        item = _read_file_topics(candidate, "user_config" if candidate == path else "policy")
+        if item is not None:
             inputs.append(item)
     return inputs
 
 
-def _native_replacement(settings, prefix, completed):
-    inputs = _native_inputs(settings, prefix)
-    if any(item.identity not in completed for item in inputs):
+def _host_settings_lock(path):
+    from hermes_cli import config as host_config, plugins_state
+
+    plugin_lock = getattr(plugins_state, "_locked_plugin_state", None)
+    config_lock = getattr(host_config, "_CONFIG_LOCK", None)
+    if plugin_lock is None or config_lock is None:
         return None
-    updates = {}
-    if any(item.provenance == NATIVE_SETTINGS_KEY for item in inputs):
-        raw = settings[NATIVE_SETTINGS_KEY]
-        blob = _native_blob(raw)
-        del blob[_FIELD]
-        updates[NATIVE_SETTINGS_KEY] = json.dumps(blob) if isinstance(raw, str) else blob
-    if _FIELD in settings:
-        updates[_FIELD] = _MISSING
-    return updates
+
+    @contextmanager
+    def locked():
+        with plugin_lock(path), config_lock:
+            yield
+
+    return locked()
 
 
-def _apply_native_updates(updates, setter, unsetter):
-    for key, value in updates.items():
-        if value is _MISSING:
-            if callable(unsetter):
-                unsetter(key)
-        elif callable(setter):
-            setter(key, value)
-
-
-def _remove_native(native, completed):
-    path = _host_path(native)
-    if path is None:
-        getter = _native_getter(native)
-        if getter is None:
-            return True
-        if isinstance(native, MutableMapping):
-            setter, unsetter = native.__setitem__, native.__delitem__
-        else:
-            setter = getattr(native, "set_config", None)
-            unsetter = getattr(native, "unset_config", None)
-        for key in (NATIVE_SETTINGS_KEY, _FIELD):
-            value = getter(key, _UNSET)
-            if value is _UNSET:
-                continue
-            updates = _native_replacement({key: value}, "native:", completed)
-            if updates is None:
-                return False
-            _apply_native_updates(updates, setter, unsetter)
-        return True
-
+def _remove_host_topics(native, path, inputs, *, lock):
     from hermes_cli import config as host_config, managed_scope
-    from hermes_cli.plugins_state import _locked_plugin_state
 
-    # Use the host writer's locks for the comparison and replacement.
-    with _locked_plugin_state(path), host_config._CONFIG_LOCK:
+    def read_for_removal(path):
         raw = host_config.read_user_config_raw(path)
-        changed = False
-        for prefix, key_path, settings in _host_sections(native, path, raw):
-            updates = _native_replacement(settings, prefix, completed)
-            if updates is None:
-                return False
-            if not updates:
-                continue
-            if host_config.is_managed() or any(
-                    managed_scope.is_key_managed(key_path + key) for key in updates):
-                raise PermissionError("legacy topic settings are managed")
-            _apply_native_updates(updates, settings.__setitem__, settings.__delitem__)
-            changed = True
-        if changed:
+        sections = list(_host_sections(native, path, raw))
+        fingerprint = tuple(item.identity for item in _host_inputs(sections))
+
+        def remove():
+            for _, key_path, settings in sections:
+                for key in (_FIELD, NATIVE_SETTINGS_KEY):
+                    if key not in settings:
+                        continue
+                    raw_value = settings[key]
+                    blob = _native_blob(raw_value) if key == NATIVE_SETTINGS_KEY else settings
+                    if _FIELD not in blob:
+                        continue
+                    if host_config.is_managed() or managed_scope.is_key_managed(key_path + key):
+                        raise PermissionError("legacy topic settings are managed")
+                    del blob[_FIELD]
+                    if key == NATIVE_SETTINGS_KEY:
+                        settings[key] = json.dumps(blob) if isinstance(raw_value, str) else blob
             host_config.atomic_config_replace(path, raw)
-    return True
+
+        return fingerprint, remove
+
+    return remove_if_unchanged(path, tuple(item.identity for item in inputs),
+                               lock=lock, read_for_removal=read_for_removal)
 
 
 def preserve_unmigrated_settings(raw, payload):
@@ -269,34 +260,25 @@ def preserve_unmigrated_file_settings(path, payload):
     return preserve_unmigrated_settings(raw, payload)
 
 
-def _remove_file_topics(path, completed):
-    saved = _read_file_topics(path)
-    if saved is None:
-        return True
-    item, blob, raw = saved
-    if item.identity not in completed:
-        return False
-    del blob[_FIELD]
-
-    def unchanged():
-        # Recheck after the replacement is written and synced. Changes to
-        # sibling settings also need a fresh read before rewriting the file.
-        try:
-            return path.read_bytes() == raw
-        except FileNotFoundError:
-            return False
-
-    return _atomic_write(path, blob, before_replace=unchanged)
-
-
-def _remove_settings(native, path, policy_path, completed, *, clean_policy):
-    # Keep the effective source in place until the lower-precedence copies
-    # have been cleaned up, so a retry cannot promote a shadowed copy.
-    paths = (policy_path, path) if clean_policy else (path,)
-    for candidate in dict.fromkeys(paths):
-        if not _remove_file_topics(candidate, completed):
-            return False
-    return _remove_native(native, completed)
+def _remove_settings(native, inputs, handle, *, clean_policy, at):
+    deferred = False
+    for source in ("policy", "user_config", "native"):
+        items = [item for item in inputs if item.source == source]
+        if not items or (source == "policy" and not clean_policy):
+            continue
+        # The host context is the only source with a verified writer lock.
+        host_path = _host_path(native) if source == "native" else None
+        lock = _host_settings_lock(host_path) if host_path is not None else None
+        if lock is not None and not deferred:
+            return _remove_host_topics(native, host_path, items, lock=lock)
+        # Keep higher-precedence values in place while lower copies remain.
+        reason = "lower_precedence_cleanup_deferred" if lock is not None else "no_shared_settings_lock"
+        for item in items:
+            path, fingerprint = item.identity
+            outcome = remove_if_unchanged(path, fingerprint, lock=None)
+            _append(handle, **item.scope(inputs[0], at), outcome=outcome, reason=reason)
+        deferred = True
+    return "cleanup_deferred" if deferred else "removed"
 
 
 def migrate_settings(*, native, path, state_dir, clock, policy_path=None, clean_policy=True):
@@ -310,11 +292,14 @@ def migrate_settings(*, native, path, state_dir, clock, policy_path=None, clean_
     with _open_journal(store.root, write=True) as handle:
         inputs = _read_settings(path, native, policy_path)
         while inputs and inputs[0].entries():
-            _, completed = _migrate_inputs(store, inputs, handle, now=clock.now())
+            now = clock.now()
+            _migrate_inputs(store, inputs, handle, now=now)
             current = _read_settings(path, native, policy_path)
-            if current == inputs and _remove_settings(
-                    native, path, policy_path, completed, clean_policy=clean_policy):
-                return
+            if current == inputs:
+                outcome = _remove_settings(native, inputs, handle, clean_policy=clean_policy,
+                                           at=now.isoformat())
+                if outcome != "stale":
+                    return
             inputs = _read_settings(path, native, policy_path)
 
 
@@ -344,7 +329,7 @@ def _open_journal(state_dir, *, write):
 
 def _read_journal(handle, *, repair_tail=False):
     completed = {}
-    pending = set()
+    pending = {}
     count = 0
     if handle is None:
         return completed, count
@@ -365,10 +350,11 @@ def _read_journal(handle, *, repair_tail=False):
             continue
         run = tuple(row.get(key) for key in ("input_path", "input_fingerprint", "run_id"))
         scoped = all(isinstance(part, str) for part in run)
+        precedence = _precedence(row)
         if row.get("outcome") == "pending" and scoped:
             value = row.get("input_value")
             if isinstance(value, str) and _fingerprint(value) == run[1]:
-                pending.add(run)
+                pending[run] = precedence
         if row.get("outcome") != "completed":
             continue
         migrated = row.get("migrated")
@@ -376,7 +362,7 @@ def _read_journal(handle, *, repair_tail=False):
             raise ValueError("invalid legacy topics migration count")
         count = max(count, migrated)
         # Unscoped legacy completion rows are only useful for reporting.
-        if scoped and run in pending:
+        if scoped and pending.get(run) == precedence:
             completed[run[:2]] = row
 
 
@@ -426,25 +412,33 @@ def _accounted(entries, recorded):
 def _migrate_inputs(store, inputs, handle, *, now):
     result = {"migration_id": MIGRATION_ID, "outcome": "already_migrated", "migrated": [], "skipped": []}
     prior, count = _read_journal(handle, repair_tail=True)
-    completed = set()
     at = now if isinstance(now, str) else now.isoformat()
     seen = set()
-    for index, item in enumerate(inputs):
+    effective = inputs[0]
+    for item in inputs:
         entries = item.entries()
-        input_path, fingerprint = item.identity
-        scope = {"input_path": input_path, "input_fingerprint": fingerprint, "at": at}
+        scope = item.scope(effective, at)
         previous = prior.get(item.identity)
-        if previous and _accounted(entries, previous.get("entries")):
+        accounted = previous and _accounted(entries, previous.get("entries"))
+        same_precedence = accounted and _precedence(previous) == _precedence(scope)
+        if same_precedence:
             _append(handle, **scope, run_id=previous["run_id"], outcome="already_migrated",
                     entries=previous["entries"], migrated=count)
         else:
             run_id = uuid4().hex
+            if accounted and (previous.get("effective_source") or (
+                    item is effective and any(entry["disposition"] == "shadowed"
+                                              for entry in previous["entries"]))):
+                _append(handle, **scope, run_id=run_id, outcome="precedence_changed",
+                        previous_run_id=previous["run_id"],
+                        previous_effective_source=previous.get("effective_source"),
+                        previous_effective_input_path=previous.get("effective_input_path"))
             _append(handle, **scope, run_id=run_id, outcome="pending",
                     input_value=item.serialised,
                     entries=[{**entry, "disposition": "pending"} for entry in entries])
             dispositions = []
             for entry in entries:
-                if index == 0:
+                if item is effective:
                     disposition, reason, goal = _pin_topic(store, entry["topic"], seen, now=now)
                 else:
                     disposition, reason, goal = "shadowed", "shadowed", None
@@ -461,8 +455,7 @@ def _migrate_inputs(store, inputs, handle, *, now):
             count = max(count, leases.count_owner_pins_for_reference(store, MIGRATION_ID))
             _append(handle, **scope, run_id=run_id, outcome="completed",
                     entries=dispositions, migrated=count)
-        completed.add(item.identity)
-    return result, completed
+    return result
 
 
 def migrate_topics(store, *, config, now=None) -> dict:
@@ -472,9 +465,8 @@ def migrate_topics(store, *, config, now=None) -> dict:
     if isinstance(config, dict):
         field = _FIELD if _FIELD in config else "topics"
         value = config.get(field)
-    item = _Input(f"supplied:{field}", field, _serialise(value))
+    item = _Input(f"supplied:{field}", "supplied", field, _serialise(value))
     if not item.entries():
         return {"migration_id": MIGRATION_ID, "outcome": "empty", "migrated": [], "skipped": []}
     with _open_journal(store.root, write=True) as handle:
-        result, _ = _migrate_inputs(store, [item], handle, now=store.clock.now() if now is None else now)
-    return result
+        return _migrate_inputs(store, [item], handle, now=store.clock.now() if now is None else now)
