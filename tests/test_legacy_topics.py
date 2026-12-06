@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import socket
@@ -15,8 +16,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from proactive_pilot import data_migration, leases, legacy_topics
+from proactive_pilot import adaptive, data_migration, leases, legacy_topics
 from proactive_pilot.clock import SeededClock
+from proactive_pilot.discovery_search import SearchInputError, prepare_query
 from proactive_pilot.state import StateStore
 
 TOPIC = "coastal wind forecasts"
@@ -62,6 +64,16 @@ def _rows(store):
     return [json.loads(line) for line in _journal(store).read_text().splitlines()]
 
 
+def _run_settings(store, *, native=None, path=None):
+    path = path or store.root.parent / "user_config.json"
+    legacy_topics.migrate_settings(native=native, path=path, state_dir=store.root, clock=store.clock)
+
+
+def _pin_goals(store):
+    return {row["goal"] for row in leases.lease_state(store)["leases"].values()
+            if row["origin"] == "owner" and row["status"] == "active"}
+
+
 def test_flat_list_is_migrated_once_as_pins(store):
     config = {"public_interests": [TOPIC, OTHER_TOPIC]}
     result = legacy_topics.migrate_topics(store, config=config)
@@ -80,26 +92,26 @@ def test_flat_list_is_migrated_once_as_pins(store):
     }
 
 
-def test_dict_and_blob_shapes_are_read_and_deduplicated(store):
+def test_dict_and_blob_shapes_keep_the_effective_setting(store):
     config_path = store.root.parent / "user_config.json"
     old_blob = {"schema": 1, "version": 0, "public_interests": [TOPIC.upper(), "urban forests"]}
     config_path.write_text(json.dumps(old_blob))
-    config = legacy_topics._read_settings(
-        config_path, {"public_interests": json.dumps({"topics": [TOPIC, OTHER_TOPIC]}),
-                             "user_config": json.dumps({"topics": ["tidal currents", OTHER_TOPIC]})},
-    )
-    result = legacy_topics.migrate_topics(store, config=config)
-    assert result["migrated"] == [
-        {"topic": TOPIC, "provenance": "public_interests"},
-        {"topic": OTHER_TOPIC, "provenance": "public_interests"},
-        {"topic": "tidal currents", "provenance": "user_config"},
-        {"topic": "urban forests", "provenance": "user_config.json"},
+    settings = {"public_interests": json.dumps({"topics": [TOPIC, OTHER_TOPIC]}),
+                "user_config": json.dumps({"public_interests": ["tidal currents", OTHER_TOPIC]})}
+    _run_settings(store, native=settings)
+    assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+    completed = [row for row in _rows(store) if row["outcome"] == "completed"]
+    assert [(entry["topic"], entry["provenance"], entry["disposition"])
+            for row in completed for entry in row["entries"]] == [
+        (TOPIC, "public_interests", "pinned"),
+        (OTHER_TOPIC, "public_interests", "pinned"),
+        ("tidal currents", "user_config", "shadowed"),
+        (OTHER_TOPIC, "user_config", "shadowed"),
+        (TOPIC.upper(), "user_config.json", "shadowed"),
+        ("urban forests", "user_config.json", "shadowed"),
     ]
-    assert result["skipped"] == [
-        {"topic": OTHER_TOPIC, "provenance": "user_config", "reason": "duplicate"},
-        {"topic": TOPIC.upper(), "provenance": "user_config.json", "reason": "duplicate"},
-    ]
-    assert json.loads(config_path.read_text()) == old_blob
+    assert settings == {"user_config": "{}"}
+    assert json.loads(config_path.read_text()) == {"schema": 1, "version": 0}
 
 
 @pytest.mark.parametrize("config", [
@@ -115,17 +127,42 @@ def test_empty_or_missing_migrates_nothing_and_creates_nothing(tmp_path, config)
     assert list(tmp_path.iterdir()) == []
 
 
-def test_second_run_is_idempotent(store):
-    config = {"topics": [TOPIC]}
-    legacy_topics.migrate_topics(store, config=config)
+def test_second_run_with_unchanged_input_journals_already_migrated(store):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [TOPIC]}))
+    with pytest.MonkeyPatch.context() as patch:
+        def stop_before_cleanup(*args, **kwargs):
+            raise OSError("synthetic interruption after completion")
+
+        patch.setattr(legacy_topics, "_remove_settings", stop_before_cleanup)
+        with pytest.raises(OSError, match="synthetic interruption"):
+            _run_settings(store)
     leases.demote_pin(store, goal=TOPIC, reference="owner:dismiss")
     before = (store.root / leases.LEASE_FILE).read_bytes()
-    result = legacy_topics.migrate_topics(store, config={"topics": [TOPIC, OTHER_TOPIC]})
-    assert result["outcome"] == "already_migrated"
-    assert result["migrated"] == []
+    _run_settings(store)
+    assert json.loads(path.read_text()) == {}
     assert (store.root / leases.LEASE_FILE).read_bytes() == before
-    assert [row["outcome"] for row in _rows(store)] == ["pending", "completed", "already_migrated"]
+    rows = _rows(store)
+    assert [row["outcome"] for row in rows] == ["pending", "completed", "already_migrated"]
+    assert len({row["input_fingerprint"] for row in rows}) == 1
+    assert len({row["run_id"] for row in rows}) == 1
+    assert rows[1]["entries"] == rows[2]["entries"]
     assert legacy_topics.migrated_count(store.root) == 1
+
+
+def test_old_unscoped_completion_does_not_authorize_cleanup(store):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [OTHER_TOPIC]}))
+    leases.record_owner_interest(store, goal=TOPIC, reference=legacy_topics.MIGRATION_ID)
+    _journal(store).write_text(json.dumps({"migration_id": legacy_topics.MIGRATION_ID,
+                                          "outcome": "completed", "migrated": 1}) + "\n")
+
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {}
+    assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+    assert _rows(store)[-1]["entries"][0]["topic"] == OTHER_TOPIC
+    assert legacy_topics.migrated_count(store.root) == 2
 
 
 def test_journal_row_precedes_the_lease_write(store, monkeypatch):
@@ -185,10 +222,9 @@ def test_invalid_or_duplicate_topic_is_reported_as_skipped(store):
     result = legacy_topics.migrate_topics(store, config=config)
     assert [row["topic"] for row in result["migrated"]] == [TOPIC]
     assert [(row["topic"], row["reason"]) for row in result["skipped"]] == [
-        (" coastal  WIND forecasts ", "duplicate"), (url, "too_few_public_words"),
+        (" coastal  WIND forecasts ", "duplicate"), (url, "not_public_text"),
         (42, "invalid_text"), (f"{OTHER_TOPIC} {url}", "not_public_text"),
     ]
-    assert url not in _journal(store).read_text()
 
 
 def test_cap_counts_existing_pins_and_reports_overflow(store, monkeypatch):
@@ -201,6 +237,235 @@ def test_cap_counts_existing_pins_and_reports_overflow(store, monkeypatch):
         "already_recorded", "pin_cap_reached",
     ]
     assert leases.lease_state(store)["leases"][pin["id"]] == pin
+
+
+def test_one_word_label_is_pinned_and_survives_cleanup(store, plugin, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": ["astronomy"], "timezone": "UTC"}))
+
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {"timezone": "UTC"}
+    assert _pin_goals(store) == {"astronomy"}
+    now = store.clock.now()
+    selection = leases.LeaseSelection(store, now)
+    assert selection.goal_status("Astronomy") is True
+    with pytest.raises(SearchInputError, match="too_few_public_words"):
+        prepare_query("astronomy", purpose="approved_interest")
+    assert adaptive._prepare_interest_plan(
+        {}, store.clock, store=store, planner=None, now=now, leases=selection) is None
+    assert not (store.root / adaptive.INTEREST_STATE).exists()
+
+    package, paths = plugin
+    monkeypatch.setattr(paths, "state_dir", lambda: store.root)
+    monkeypatch.setattr("proactive_pilot.clock.Clock", lambda: store.clock)
+    conversation = importlib.import_module(f"{package.__name__}.secretary.secretary_conversation")
+    conversation._owner_interest_turn("cli", "Follow observational astronomy instead of astronomy",
+                                      chat_type="", is_shared=False, parent_session_id="",
+                                      session_id="owner", turn_id="expand")
+    assert _pin_goals(store) == {"observational astronomy"}
+    assert leases.LeaseSelection(store, now).pinned_interests == ["observational astronomy"]
+
+
+def test_invalid_label_is_preserved_in_the_journal_before_deletion(store, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    invalid = ["https://example.test/word", "local owner@example.test", "call +65 8123 4567",
+               "archive 123456", "first\nsecond", "x" * 121, "!", 42]
+    labels = ["planet 9", *invalid]
+    path.write_text(json.dumps({"public_interests": labels}))
+    atomic_write = legacy_topics._atomic_write
+
+    def check_journal(candidate, payload, **kwargs):
+        pending, completed = _rows(store)
+        assert json.loads(pending["input_value"]) == labels
+        assert [entry["topic"] for entry in completed["entries"]] == labels
+        assert [entry["disposition"] for entry in completed["entries"]] == [
+            "pinned", *["invalid_label"] * len(invalid),
+        ]
+        return atomic_write(candidate, payload, **kwargs)
+
+    monkeypatch.setattr(legacy_topics, "_atomic_write", check_journal)
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {}
+    assert _pin_goals(store) == {"planet 9"}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_changed_value_between_completion_and_cleanup_is_migrated_not_deleted(store, monkeypatch, restart):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [TOPIC]}))
+    remove = legacy_topics._remove_settings
+
+    def edit_before_cleanup(*args, **kwargs):
+        assert _rows(store)[-1]["outcome"] == "completed"
+        path.write_text(json.dumps({"public_interests": [OTHER_TOPIC], "timezone": "UTC"}))
+        monkeypatch.setattr(legacy_topics, "_remove_settings", remove)
+        if restart:
+            raise OSError("synthetic interruption before cleanup")
+        return remove(*args, **kwargs)
+
+    monkeypatch.setattr(legacy_topics, "_remove_settings", edit_before_cleanup)
+    if restart:
+        with pytest.raises(OSError, match="synthetic interruption"):
+            _run_settings(store)
+        assert json.loads(path.read_text())["public_interests"] == [OTHER_TOPIC]
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {"timezone": "UTC"}
+    assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+    completed = [row for row in _rows(store) if row["outcome"] == "completed"]
+    assert [row["entries"][0]["topic"] for row in completed] == [TOPIC, OTHER_TOPIC]
+    assert len({row["run_id"] for row in completed}) == 2
+    assert [row["input_fingerprint"] for row in completed] == [
+        hashlib.sha256(json.dumps([label], separators=(",", ":")).encode()).hexdigest()
+        for label in (TOPIC, OTHER_TOPIC)
+    ]
+
+
+def test_file_edit_after_staging_cleanup_gets_its_own_fingerprint(store, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    original = f'[{json.dumps(TOPIC)}, 42]'
+    revised = f'[\n  {json.dumps(TOPIC)}, 42.0\n]'
+    path.write_text(f'{{"public_interests": {original}}}')
+    atomic_write = legacy_topics._atomic_write
+
+    def write_after_edit(candidate, payload, *, before_replace):
+        def edit_before_replace():
+            path.write_text(f'{{"public_interests": {revised}, "timezone": "UTC"}}')
+            assert before_replace() is False
+            return False
+
+        monkeypatch.setattr(legacy_topics, "_atomic_write", atomic_write)
+        return atomic_write(candidate, payload, before_replace=edit_before_replace)
+
+    monkeypatch.setattr(legacy_topics, "_atomic_write", write_after_edit)
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {"timezone": "UTC"}
+    assert _pin_goals(store) == {TOPIC}
+    pending = [row for row in _rows(store) if row["outcome"] == "pending"]
+    assert [row["input_value"] for row in pending] == [original, revised]
+    assert [row["input_fingerprint"] for row in pending] == [
+        hashlib.sha256(value.encode()).hexdigest() for value in (original, revised)
+    ]
+
+
+def test_crash_after_pinning_before_cleanup_is_recoverable(store, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": [TOPIC, OTHER_TOPIC]}))
+    append = legacy_topics._append
+
+    def fail_before_completion(handle, **row):
+        if row["outcome"] == "completed":
+            assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
+            raise OSError("synthetic interruption after pinning")
+        return append(handle, **row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_topics, "_append", fail_before_completion)
+        with pytest.raises(OSError, match="synthetic interruption"):
+            _run_settings(store)
+
+    assert json.loads(path.read_text())["public_interests"] == [TOPIC, OTHER_TOPIC]
+    assert [entry["topic"] for entry in _rows(store)[0]["entries"]] == [TOPIC, OTHER_TOPIC]
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+    _run_settings(store)
+
+    assert json.loads(path.read_text()) == {}
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+    assert [entry["disposition"] for entry in _rows(store)[-1]["entries"]] == [
+        "already_recorded", "already_recorded",
+    ]
+
+
+def test_policy_only_install_is_migrated_with_its_source_recorded(plugin):
+    package, paths = plugin
+    paths.policy_path().write_text(json.dumps({"public_interests": [TOPIC], "timezone": "UTC"}))
+
+    package.register(SimpleNamespace(register_cli_command=lambda **spec: None))
+
+    store = StateStore(paths.state_dir(), SeededClock("2026-12-02T00:00:00+00:00"))
+    assert not paths.user_config_path().exists()
+    assert json.loads(paths.policy_path().read_text()) == {"timezone": "UTC"}
+    assert _pin_goals(store) == {TOPIC}
+    completed = _rows(store)[-1]
+    assert completed["input_path"] == str(paths.policy_path())
+    assert completed["entries"] == [{"topic": TOPIC, "disposition": "pinned", "provenance": "policy.json"}]
+
+
+@pytest.mark.parametrize("native", [{"public_interests": [TOPIC]},
+                                    {"user_config": {"public_interests": [TOPIC]}}, None])
+def test_precedence_prefers_native_settings_over_policy(store, native):
+    path = store.root.parent / "user_config.json"
+    path.write_text(json.dumps({"public_interests": ["urban forests"]}))
+    path.with_name("policy.json").write_text(json.dumps({"public_interests": [OTHER_TOPIC]}))
+    expected = {TOPIC} if native else {"urban forests"}
+
+    _run_settings(store, native=native)
+    _run_settings(store, native=native)
+
+    assert _pin_goals(store) == expected
+    assert json.loads(path.read_text()) == {}
+    assert json.loads(path.with_name("policy.json").read_text()) == {}
+    assert _rows(store)[-1]["entries"] == [{"topic": OTHER_TOPIC, "disposition": "shadowed",
+                                           "provenance": "policy.json", "reason": "shadowed"}]
+
+
+def test_field_is_deleted_only_after_every_entry_is_accounted(store, monkeypatch):
+    path = store.root.parent / "user_config.json"
+    labels = [TOPIC, OTHER_TOPIC]
+    path.write_text(json.dumps({"public_interests": labels}))
+    append = legacy_topics._append
+
+    def leave_incomplete_completion(handle, **row):
+        if row["outcome"] == "completed":
+            append(handle, **{**row, "entries": row["entries"][:1]})
+            raise OSError("synthetic incomplete completion")
+        return append(handle, **row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_topics, "_append", leave_incomplete_completion)
+        with pytest.raises(OSError, match="synthetic incomplete completion"):
+            _run_settings(store)
+
+    atomic_write = legacy_topics._atomic_write
+
+    def check_completion(candidate, payload, **kwargs):
+        row = _rows(store)[-1]
+        assert row["outcome"] == "completed"
+        assert row["run_id"] != _rows(store)[1]["run_id"]
+        assert [entry["topic"] for entry in row["entries"]] == labels
+        assert all(entry["disposition"] == "already_recorded" for entry in row["entries"])
+        return atomic_write(candidate, payload, **kwargs)
+
+    assert json.loads(path.read_text())["public_interests"] == labels
+    monkeypatch.setattr(legacy_topics, "_atomic_write", check_completion)
+    _run_settings(store)
+    assert json.loads(path.read_text()) == {}
+
+
+def test_explicit_policy_import_uses_journal_without_rewriting_source(plugin, capsys):
+    package, paths = plugin
+    cli = importlib.import_module(f"{package.__name__}.secretary.secretary_cli")
+    cli.set_native_context(None)
+    source = paths.data_root() / "archived-policy.json"
+    original = json.dumps({"public_interests": [TOPIC], "timezone": "UTC"})
+    source.write_text(original)
+    command = argparse.Namespace(action="migrate", from_policy=str(source), json=True, dry_run=True)
+
+    assert cli.configure_command(command) == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"]
+    assert not paths.state_dir().exists()
+    command.dry_run = False
+    assert cli.configure_command(command) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+
+    assert source.read_text() == original
+    assert "public_interests" not in json.loads(paths.user_config_path().read_text())
+    store = StateStore(paths.state_dir(), SeededClock("2026-12-02T00:00:00+00:00"))
+    assert _pin_goals(store) == {TOPIC}
+    assert _rows(store)[-1]["input_path"] == str(source)
 
 
 def test_failed_migration_leaves_the_key_in_place(plugin, monkeypatch, capsys):
@@ -216,7 +481,7 @@ def test_failed_migration_leaves_the_key_in_place(plugin, monkeypatch, capsys):
     def fail(*args, **kwargs):
         raise OSError("synthetic startup migration failure")
 
-    monkeypatch.setattr(legacy_topics, "migrate_topics", fail)
+    monkeypatch.setattr(legacy_topics, "_migrate_inputs", fail)
     package.register(ctx)
     assert registered == ["secretary"]
     assert "legacy topics migration failed (OSError)" in capsys.readouterr().err
@@ -224,8 +489,7 @@ def test_failed_migration_leaves_the_key_in_place(plugin, monkeypatch, capsys):
     assert paths.user_config_path().read_text() == original_file
 
 
-@pytest.mark.parametrize("prior_migration", [False, True])
-def test_upgraded_config_has_the_key_removed_after_migration(plugin, prior_migration):
+def test_upgraded_config_has_the_key_removed_after_migration(plugin):
     package, paths = plugin
     original = {"version": 0, "public_interests": [TOPIC], "timezone": "Asia/Singapore"}
     paths.user_config_path().write_text(json.dumps(original))
@@ -236,11 +500,6 @@ def test_upgraded_config_has_the_key_removed_after_migration(plugin, prior_migra
     }
     ctx = SimpleNamespace(get_config=settings.get, unset_config=settings.__delitem__,
                           set_config=settings.__setitem__, register_cli_command=lambda **spec: None)
-    if prior_migration:
-        prior_store = StateStore(paths.state_dir(), SeededClock("2026-12-01T00:00:00+00:00"))
-        legacy_topics.migrate_topics(
-            prior_store, config=legacy_topics._read_settings(paths.user_config_path(), ctx))
-
     package.register(ctx)
     assert settings == {
         "user_config": json.dumps({"mail": {"accounts": ["owner"]}}),
@@ -250,14 +509,11 @@ def test_upgraded_config_has_the_key_removed_after_migration(plugin, prior_migra
         "version": 0, "timezone": "Asia/Singapore",
     }
     current = StateStore(paths.state_dir(), SeededClock("2026-12-02T00:00:00+00:00"))
-    assert {row["goal"] for row in leases.lease_state(current)["leases"].values()} == {TOPIC, OTHER_TOPIC}
+    assert _pin_goals(current) == {TOPIC}
     rows = _rows(current)
-    outcomes = ["pending", "completed"]
-    if prior_migration:
-        outcomes.append("already_migrated")
-    assert [row["outcome"] for row in rows] == [*outcomes, "removed", "removed"]
-    assert rows[-2]["settings"] == ["native flat setting", "native user_config"]
-    assert rows[-1]["settings"] == ["user_config.json"]
+    assert [row["outcome"] for row in rows] == ["pending", "completed"] * 3
+    assert [row["entries"][0]["disposition"] for row in rows[1::2]] == ["pinned", "shadowed", "shadowed"]
+    assert len({row["input_path"] for row in rows}) == 3
     journal_before = _journal(current).read_bytes()
     package.register(ctx)
     assert _journal(current).read_bytes() == journal_before
@@ -312,8 +568,8 @@ def test_real_host_settings_delete_only_the_retired_values(tmp_path, monkeypatch
     assert config["plugins"]["entries"]["sibling-plugin"] == {"settings": {"enabled": True}}
     assert "# keep this comment" in path.read_text()
     assert "public_interests" not in path.read_text()
-    assert leases.lease_state(store)["pinned"] == 2
-    assert _rows(store)[-1]["outcome"] == "removed"
+    assert _pin_goals(store) == {TOPIC}
+    assert _rows(store)[-1]["entries"][0]["disposition"] == "shadowed"
 
 
 def test_startup_imports_file_topics_and_status_only_reads(plugin, monkeypatch, capsys):

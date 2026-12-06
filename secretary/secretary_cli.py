@@ -2259,6 +2259,13 @@ def configure_command(args: argparse.Namespace) -> int:
                        "policy_overrides": userconfig.policy_overrides(migrated)},
                       as_json=as_json, human=f"config migrate (dry-run): reviewed {src}")
                 return 0
+            if not source_is_config:
+                from proactive_pilot.clock import Clock
+                from proactive_pilot.legacy_topics import migrate_settings
+
+                migrate_settings(native=get_native_context(), path=path, policy_path=src,
+                                 state_dir=paths.state_dir(), clock=Clock(),
+                                 clean_policy=src.absolute() == paths.policy_path().absolute())
             force_write = bool(getattr(args, "force", False)) or source_is_config
             nonempty = path.exists() and bool(path.read_text(encoding="utf-8").strip())
             if nonempty and not force_write:

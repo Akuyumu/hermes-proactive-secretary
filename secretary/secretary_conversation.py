@@ -475,7 +475,9 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
         import paths  # type: ignore[no-redef]
     from proactive_pilot.clock import Clock
     from proactive_pilot.contextsnapshot import context_texts, load_context_snapshot
-    from proactive_pilot.leases import public_lease_text, record_owner_interest
+    from proactive_pilot.leases import (
+        lease_state, owner_interest_label, public_lease_text, record_owner_interest,
+    )
     from proactive_pilot.state import StateStore
     from proactive_pilot.watchstore import validate_public_topic
     from .secretary_interest_tool import is_deictic_interest
@@ -493,10 +495,22 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
     prior_goal = correction["old"] if correction else (withdrawal or pin)["goal"]
     if withdrawal:
         prior_goal = re.sub(r"\s+anymore$", "", prior_goal, flags=re.IGNORECASE)
+    stored_label = False
     try:
         goal = public_goal(prior_goal)
     except ValueError:
-        return
+        if not (correction or withdrawal):
+            return
+        try:
+            goal = owner_interest_label(prior_goal.strip(" \"'“”‘’"))
+        except ValueError:
+            return
+        if is_deictic_interest(goal) or not any(
+            row["origin"] == "owner" and row["status"] == "active" and row["goal"].casefold() == goal.casefold()
+            for row in lease_state(store, now=now)["leases"].values()
+        ):
+            return
+        stored_label = True
     replacement = None
     if correction:
         try:
@@ -508,7 +522,8 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
     turn_key = turn_id or f"{now.isoformat()}|{text}"
     reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
     record_owner_interest(store, goal=goal, reference=reference, now=now,
-                          withdraw=bool(correction or withdrawal), replacement=replacement)
+                          withdraw=bool(correction or withdrawal), replacement=replacement,
+                          stored_label=stored_label)
 
 
 def _previous_human_turn_at(history: Any) -> float | None:

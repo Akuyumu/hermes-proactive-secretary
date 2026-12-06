@@ -15,7 +15,7 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .clock import Clock
 
@@ -68,7 +68,9 @@ def file_lock(path: Path) -> Iterator[bool]:
         os.close(fd)
 
 
-def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write(path: Path, payload: dict[str, Any], *,
+                  before_replace: Callable[[], bool] | None = None) -> bool:
+    """Stage the payload and replace the target if the optional check passes."""
     _refuse_symlink(path)
     _refuse_symlink(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,7 +83,10 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
+        if before_replace is not None and not before_replace():
+            return False
         os.replace(tmp, path)
+        return True
     finally:
         if os.path.exists(tmp):
             try:

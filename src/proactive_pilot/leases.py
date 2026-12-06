@@ -10,10 +10,11 @@ import stat
 from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from unicodedata import category
 from uuid import uuid4
 
 from .discovery import canonical_source_url
-from .discovery_search import SearchInputError, _public_text
+from .discovery_search import SearchInputError, _IDENTIFIER_RE, _WORD_RE, _public_text, prepare_query
 from .publicfeeds import URLRejected, validate_public_url
 from .state import CorruptStateError
 
@@ -180,6 +181,21 @@ def public_lease_text(text, *, private_context=None, min_words=2):
     if without_numbers == cleaned:
         return cleaned
     return _public_text(without_numbers, private_context=private_context, min_words=min_words)
+
+
+def owner_interest_label(raw: str) -> str:
+    """Validate a stored interest label without applying outbound query rules."""
+    if not isinstance(raw, str):
+        raise SearchInputError("invalid_text")
+    if len(raw) > 120:
+        raise SearchInputError("text_too_long")
+    if any(category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise SearchInputError("control_character")
+    if _IDENTIFIER_RE.search(raw) or re.search(r"\b(?:https?|ftp|file|data|mailto|tel):", raw, re.I):
+        raise SearchInputError("not_public_text")
+    if not _WORD_RE.search(raw):
+        raise SearchInputError("too_few_public_words")
+    return " ".join(raw.split())
 
 
 def _identity(goal, source):
@@ -549,13 +565,21 @@ class LeaseSelection:
                 if active and record.get("adoption_run"):
                     self.adopted_sources[url] = record
             elif active and record["origin"] == "owner":
-                self.pinned_interests.append(record["goal"])
+                try:
+                    prepare_query(record["goal"], purpose="approved_interest")
+                except SearchInputError:
+                    pass
+                else:
+                    self.pinned_interests.append(record["goal"])
             if not active:
                 lapses = self._url_lapses if url else self._pin_lapses
                 lapses[key] = record["lapse_reason"]
 
     def goal_key(self, topic) -> str:
         if self.goals:
+            key = " ".join(topic.split()).casefold() if isinstance(topic, str) else ""
+            if key in self.goals:
+                return key
             try:
                 return public_lease_text(topic).casefold()
             except SearchInputError:
@@ -704,16 +728,17 @@ def dismiss_interest(store, *, goal, reference, replacement=None, now=None, revi
 
 def record_owner_interest(store, *, goal, reference, withdraw=False, replacement=None,
                           now=None, require_existing=False, judgement="owner statement",
-                          only_new=False, pin_cap=None) -> list[dict]:
+                          only_new=False, pin_cap=None, stored_label=False) -> list[dict]:
     """Apply an explicit owner statement or correction to its named goal.
 
     A correction blocks the old goal and can pin its explicitly named
     replacement in the same durable write. A keep request requires an existing
     interest and refreshes its owner reference. Imports can pass `only_new`
-    to preserve existing pin history and `pin_cap` to limit active pins.
+    to preserve existing pin history, `pin_cap` to limit active pins, and
+    `stored_label` to validate a goal as a label.
     """
     now = _now(store, now)
-    goal = public_lease_text(goal)
+    goal = owner_interest_label(goal) if stored_label else public_lease_text(goal)
     reference = _token(reference)
     judgement = public_lease_text(judgement)
     if replacement is not None:
