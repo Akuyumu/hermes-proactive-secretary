@@ -83,7 +83,10 @@ PROMPT = (
     "Do not create a watch or add URLs to memory from this search. "
     "Under active public discovery, the standing exception is to adopt something worth continuing "
     "to watch from a public read with `secretary_adopt_source` and its receipt, never an invented "
-    "URL or a single uninteresting hit. When an "
+    "URL or a single uninteresting hit. At each wake, call `secretary_review_sources`. "
+    "For each lease that is still earning its keep, use `secretary_renew_source` to renew or "
+    "revive it with fresh dated evidence from its source. Leave the rest to lapse. "
+    "A lapsed source is kept and can be revived when its goal returns. When an "
     "approved source, capability or routine expires or fails in a way a simple "
     "replacement cannot fix, do not only report the failure: investigate a "
     "successor or workaround, verify it against the original intent with real "
@@ -339,6 +342,43 @@ def _locate(cron_mod: Any, jobs: list[dict[str, Any]], ownership: dict[str, Any]
     if same_name is not None:
         return "foreign", same_name, record, "ledger id/name does not match the live job"
     return "missing", None, record, "recorded job no longer present"
+
+
+def reconcile_owned_prompt(backend: Any) -> cron.CronJobResult:
+    """Refresh one existing owned portal job by ID, preserving its live setup."""
+    ownership_path = paths.job_ownership_path()
+    ownership = portal_controls.load_ownership_strict(ownership_path)
+    name = cron.PORTAL_JOB_NAME
+    record = cron.owned_job_record(ownership, name)
+    if record is None:
+        return cron.CronJobResult(name, "missing")
+
+    # The native CLI listing may omit the full prompt. Read the stored row.
+    list_jobs = getattr(backend, "list_jobs_for_status", backend.list_jobs)
+    jobs = list(list_jobs())
+    kind, job, _, why = _locate(cron, jobs, ownership, name)
+    if kind == "missing":
+        return cron.CronJobResult(name, "missing", why)
+    if kind != "owned" or sum(j.get("name") == name for j in jobs) != 1:
+        raise cron.CronError(why or "multiple portal jobs share the owned name")
+    if job.get("no_agent") or job.get("mode") == "no-agent" or not isinstance(job.get("prompt"), str):
+        raise cron.CronError("the owned portal job does not expose a native agent prompt")
+
+    changed = job["prompt"] != PROMPT
+    if changed:
+        update = getattr(backend, "update_prompt", None)
+        if not callable(update):
+            raise cron.CronError("the cron backend cannot update an owned prompt in place")
+        job_id = _job_id(job)
+        update(job_id, PROMPT)
+        after = next((row for row in list_jobs() if _job_id(row) == job_id), None)
+        if after != {**job, "prompt": PROMPT}:
+            raise cron.CronError("the stored portal prompt update could not be verified")
+    if record.get("prompt") != PROMPT:
+        record["prompt"] = PROMPT
+        cron.save_job_ownership(ownership_path, ownership)
+    return cron.CronJobResult(name, "updated" if changed else "already-present",
+                             "prompt updated in place" if changed else "prompt is current")
 
 
 def _deliver_ok(args: Any) -> tuple[str, str]:

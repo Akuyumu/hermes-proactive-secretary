@@ -164,6 +164,7 @@ class CronBackend(Protocol):
     def add_job(self, spec: CronJobSpec) -> dict[str, Any]: ...
     def remove_job(self, job_id: str) -> dict[str, Any]: ...
     def rename_job(self, job_id: str, name: str) -> dict[str, Any]: ...
+    def update_prompt(self, job_id: str, prompt: str) -> dict[str, Any]: ...
     def update_schedule(self, job_id: str, schedule: str) -> dict[str, Any]: ...
     def update_route(self, job_id: str, provider: str, model: str,
                      reasoning: str | None = None) -> dict[str, Any]: ...
@@ -700,6 +701,24 @@ class HermesCronBackend:
                 + ", ".join(changed) + "); refusing to claim preservation"
             )
         return dict(after)
+
+    def update_prompt(self, job_id: str, prompt: str) -> dict[str, Any]:
+        """Reconcile the portal prompt through the native in-place update API."""
+        try:
+            from cron.jobs import get_job, update_job
+        except ImportError as exc:
+            raise CronError("native cron prompt update is unavailable") from exc
+        before = get_job(job_id)
+        if (not isinstance(before, dict) or _job_id(before) != job_id
+                or before.get("name") != PORTAL_JOB_NAME or before.get("no_agent")):
+            raise CronError("the portal job cannot be verified by its recorded id")
+        if before.get("prompt") == prompt:
+            return before
+        update_job(job_id, {"prompt": _validate_text("prompt", prompt, required=True)})
+        after = get_job(job_id)
+        if after != {**before, "prompt": prompt}:
+            raise CronError("the in-place portal prompt update could not be verified")
+        return after
 
     def update_schedule(self, job_id: str, schedule: str) -> dict[str, Any]:
         """Change only the schedule of one job through the native update API.
@@ -1975,6 +1994,13 @@ class InMemoryCronBackend:
                 job["name"] = str(name)
                 return dict(job)
         raise CronError(f"cron job {job_id!r} is not present to rename")
+
+    def update_prompt(self, job_id: str, prompt: str) -> dict[str, Any]:
+        for job in self.jobs:
+            if _job_id(job) == job_id:
+                job["prompt"] = prompt
+                return dict(job)
+        raise CronError(f"cron job {job_id!r} is not present to update its prompt")
 
     def update_schedule(self, job_id: str, schedule: str) -> dict[str, Any]:
         for job in self.jobs:

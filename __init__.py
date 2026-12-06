@@ -17,6 +17,7 @@ _GUIDANCE_REGISTRATION: dict = {}
 _ACKNOWLEDGE_REGISTRATION: dict = {}
 _DISCOVERY_SEARCH_REGISTRATION: dict = {}
 _ADOPT_SOURCE_REGISTRATION: dict = {}
+_SOURCE_REVIEW_REGISTRATION: dict = {}
 _INTEREST_REGISTRATION: dict = {}
 
 
@@ -196,6 +197,15 @@ def register(ctx) -> None:
         _ADOPT_SOURCE_REGISTRATION.update({
             "adopt_source_tool": False,
             "adopt_source_tool_error": type(exc).__name__,
+        })
+
+    try:
+        from .secretary.secretary_review_sources import register_tool as register_source_review_tools
+        _SOURCE_REVIEW_REGISTRATION.update(register_source_review_tools(ctx))
+    except Exception as exc:  # noqa: BLE001 - registration stays optional
+        _SOURCE_REVIEW_REGISTRATION.update({
+            "source_review_tools": False,
+            "source_review_tools_error": type(exc).__name__,
         })
 
     ctx.register_cli_command(

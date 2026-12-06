@@ -64,6 +64,14 @@ def _refused(code):
     return {"ok": False, "status": code, "error_class": code}
 
 
+def _private_context(store, ctx, session_id, now):
+    private = context_texts(load_context_snapshot(store, now, strict=True))
+    if session_id and (turn := latest_turn(ctx, session_id=session_id)):
+        if turn.get("text") and _turn_is_private_human(turn):
+            private.append(turn["text"])
+    return private
+
+
 def _dispatch(args, ctx, *, session_id, fallback_run):
     if (not isinstance(args, dict) or set(args) != set(TOOL_SCHEMA["parameters"]["required"])
             or any(not isinstance(value, str) for value in args.values())):
@@ -88,10 +96,7 @@ def _dispatch(args, ctx, *, session_id, fallback_run):
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
 
-    private = context_texts(load_context_snapshot(store, now, strict=True))
-    if session_id and (turn := latest_turn(ctx, session_id=session_id)):
-        if turn.get("text") and _turn_is_private_human(turn):
-            private.append(turn["text"])
+    private = _private_context(store, ctx, session_id, now)
     public = {}
     for field, limit in (("goal", MAX_TOPIC_CHARS), ("reason", MAX_REASON)):
         try:
@@ -112,18 +117,23 @@ def _dispatch(args, ctx, *, session_id, fallback_run):
     run_id = getattr(execution, "execution_id", None)
     run = hashlib.sha256(str(run_id or session_id or fallback_run).encode()).hexdigest()
     try:
-        leases.check_adoption(records, url=url, run=run, now=now)
+        prior = leases.check_adoption(records, url=url, run=run, now=now)
+        if prior and not leases.source_reviewable(prior, now):
+            return _refused("not_reviewable")
+        if prior and leases.renewals_in_run(store, run) >= leases.MAX_INFERRED_RENEWALS:
+            raise leases.RenewalBudgetExhausted([prior["id"]])
         url = discovery.vet_discovered_url(url)
-        kind, count, error = publicfeeds.probe_public_source(
-            url, load_policy(store.root.parent / "policy.json"), store.clock)
+        kind, count, evidence, error = publicfeeds.probe_public_source(
+            url, load_policy(store.root.parent / "policy.json"), store.clock,
+            kind=prior["source"]["kind"] if prior else None)
         if error:
             return _refused(error)
-        now = store.clock.now()
         lease = leases.upsert_lease(
-            store, action="grant", goal=public["goal"], source={"kind": kind, "url": url},
-            authority=leases.ADOPTION_AUTHORITY, evidence={"ref": f"observation:{uuid4().hex}", "at": now},
-            now=now, horizon_days=14, judgement=public["reason"], adoption_run=run,
-            private_context=private,
+            store, action="revive" if prior else "grant",
+            goal=prior["goal"] if prior else public["goal"],
+            source=prior["source"] if prior else {"kind": kind, "url": url},
+            authority=leases.ADOPTION_AUTHORITY, evidence=evidence, horizon_days=14,
+            judgement=public["reason"], adoption_run=run, renewal_run=run if prior else None,
         )
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
@@ -134,7 +144,14 @@ def _dispatch(args, ctx, *, session_id, fallback_run):
         return _refused(status)
     except leases.OwnerCorrection:
         return _refused("owner_correction")
-    return {"ok": True, "status": "adopted", "lease_id": lease["id"], "url": url, "item_count": count}
+    except leases.RenewalNeedsFreshEvidence:
+        return _refused("needs_fresh_evidence")
+    except leases.RenewalBudgetExhausted as exc:
+        return {**_refused("renewal_budget_reached"), "deferred_ids": list(exc.deferred_ids)}
+    except (leases.LeaseConflict, leases.LeaseNotReviewable):
+        return _refused("not_reviewable")
+    return {"ok": True, "status": "revived" if prior else "adopted", "lease_id": lease["id"],
+            "url": url, "item_count": count}
 
 
 def _public_read_result(ctx, *, tool_name, result, status, **_kwargs):

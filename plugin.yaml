@@ -34,6 +34,8 @@ provides_tools:
   - secretary_acknowledge
   - secretary_discovery_search
   - secretary_adopt_source
+  - secretary_review_sources
+  - secretary_renew_source
   - secretary_interest
 provides_hooks:
   - pre_llm_call

@@ -713,6 +713,7 @@ def setup_command(args: argparse.Namespace, *, backend: cron_mod.CronBackend | N
         "data_root": str(paths.data_root()),
         "steps": [],
         "jobs": [],
+        "changed_jobs": [],
         "runners": [],
         "warnings": [],
     }
@@ -897,6 +898,8 @@ def setup_command(args: argparse.Namespace, *, backend: cron_mod.CronBackend | N
                                        "deliver": spec.deliver, "script": spec.script})
                 if res.action == "created":
                     created.append(spec.name)
+                if res.action == "updated":
+                    result["changed_jobs"].append(res.name)
         else:
             result["warnings"].append("cron jobs were skipped (--no-cron)")
 
@@ -930,6 +933,12 @@ def setup_command(args: argparse.Namespace, *, backend: cron_mod.CronBackend | N
                 result.setdefault(
                     "error", "portal enable did not complete: "
                     + str(receipt.get("detail") or receipt.get("status") or "unknown"))
+        if result["ok"] and not getattr(args, "no_cron", False):
+            from . import secretary_portal
+            update = secretary_portal.reconcile_owned_prompt(cron_backend).to_dict()
+            result["portal_prompt"] = update
+            if update["action"] == "updated":
+                result["changed_jobs"].append(update["name"])
     except Exception as exc:  # noqa: BLE001 - fail loudly and roll back honestly
         result["ok"] = False
         result["error"] = f"{type(exc).__name__}: {exc}"
@@ -1076,6 +1085,7 @@ def _setup_human(result: dict[str, Any]) -> str:
     if portal:
         lines.append(f"  portal         : "
                      f"{portal.get('status') or portal.get('error') or 'unknown'}")
+    lines.append(f"  jobs updated   : {', '.join(result.get('changed_jobs', [])) or 'none'}")
     checks = result.get("checks", {})
     lines.append(f"  self-test      : {checks.get('self_test', {})}")
     lines.append("  pause anytime  : hermes secretary pause")

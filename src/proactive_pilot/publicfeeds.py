@@ -2928,8 +2928,10 @@ def _collect_one(
                         truncated=bool(len(parsed) >= int(policy.get("feed_max_items", DEFAULT_MAX_ITEMS)))), used
 
 
-def probe_public_source(url: str, policy: dict, clock: Any) -> tuple[str, int, str | None]:
-    """Collect once with the normal transport and parser, without a registry/cache."""
+def probe_public_source(
+    url: str, policy: dict, clock: Any, *, kind: str | None = None,
+) -> tuple[str, int, dict | None, str | None]:
+    """Collect once and issue a receipt for the newest dated items."""
     from .collectors import SourceTimeout, wallclock_alarm
     from .discovery import classify_hit
     from .publictransport import PinnedHTTPSTransport
@@ -2944,13 +2946,15 @@ def probe_public_source(url: str, policy: dict, clock: Any) -> tuple[str, int, s
     def identify_kind(response: FetchResponse) -> str:
         nonlocal fetched
         fetched = True
+        if kind is not None:
+            return kind
         ctype = normalized_content_type(response.headers)
         if "html" in ctype:
             return "dated_web_page"
         if "json" in ctype:
             return "web_json"
-        kind = classify_hit({"url": url}, content_type=ctype)["kind"]
-        return "dated_web_page" if kind == "web_page" else kind
+        identified = classify_hit({"url": url}, content_type=ctype)["kind"]
+        return "dated_web_page" if identified == "web_page" else identified
 
     try:
         with wallclock_alarm(timeout):
@@ -2960,12 +2964,27 @@ def probe_public_source(url: str, policy: dict, clock: Any) -> tuple[str, int, s
                 identify_kind=identify_kind,
             )
     except SourceTimeout:
-        return "", 0, "probe_failed"
+        return "", 0, None, "probe_failed"
     if not fetched:
-        return "", 0, "probe_failed"
-    if not result.healthy or not any(_parse_time(item.get("date")) for item in result.items):
-        return "", 0, "unparseable_source"
-    return rec["kind"], result.count, None
+        return "", 0, None, "probe_failed"
+    at = clock.now()
+    dated = []
+    if result.healthy:
+        for item in result.items:
+            stamp = _parse_time(item.get("date"))
+            if stamp is not None:
+                stamp = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).astimezone(timezone.utc)
+                if stamp <= at:
+                    version = [item[key] for key in ("ref", "title", "summary", "link")]
+                    dated.append((stamp, hashlib.sha256(json.dumps(version).encode()).hexdigest()))
+    if not dated:
+        return "", 0, None, "unparseable_source"
+    source_at = max(stamp for stamp, _ in dated)
+    versions = sorted({version for stamp, version in dated if stamp == source_at})
+    digest = hashlib.sha256(json.dumps([url, source_at.isoformat(), versions]).encode()).hexdigest()
+    return rec["kind"], result.count, {
+        "ref": f"observation:{digest}", "at": at, "source_at": source_at, "source_versions": versions,
+    }, None
 
 
 def _ensure_adopted_sources(registry, leases, policy, now):

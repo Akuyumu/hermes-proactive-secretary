@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .discovery import canonical_source_url
-from .discovery_search import SearchInputError, prepare_query
+from .discovery_search import SearchInputError, _public_text
 from .publicfeeds import URLRejected, validate_public_url
 from .state import CorruptStateError
 
@@ -43,6 +43,10 @@ class LeaseNotFound(LeaseError):
     """No lease matches the named interest."""
 
 
+class LeaseNotReviewable(LeaseError):
+    """A source is outside the review window or cannot be revived."""
+
+
 class PinLimitReached(LeaseError):
     """A caller's active pin limit has been reached."""
 
@@ -53,6 +57,7 @@ class AdoptionRefused(LeaseError):
     def __init__(self, status, *, lease_id=None):
         super().__init__(status)
         self.lease_id = lease_id
+
 
 class RenewalNeedsFreshEvidence(LeaseError):
     """An extension requires a new dated observation."""
@@ -118,7 +123,8 @@ def _validate_document(data):
     if (not isinstance(data, dict) or data.get("schema") != SCHEMA
             or type(data.get("revision")) is not int or data["revision"] < 0
             or any(not isinstance(data.get(key), dict)
-                   for key in ("leases", "observations", "withdrawals"))):
+                   for key in ("leases", "observations", "withdrawals"))
+            or not isinstance(data.get("renewal_runs", {}), dict)):
         raise CorruptStateError(f"{LEASE_FILE}: invalid schema")
     return data
 
@@ -167,13 +173,13 @@ def _token(value):
     return value
 
 
-def public_lease_text(text, *, private_context=None):
+def public_lease_text(text, *, private_context=None, min_words=2):
     """Use the public query rules and remove any remaining runs of digits."""
-    cleaned = prepare_query(text, purpose="source lease", private_context=private_context)
+    cleaned = _public_text(text, private_context=private_context, min_words=min_words)
     without_numbers = re.sub(r"\d+", " ", cleaned)
     if without_numbers == cleaned:
         return cleaned
-    return prepare_query(without_numbers, purpose="source lease", private_context=private_context)
+    return _public_text(without_numbers, private_context=private_context, min_words=min_words)
 
 
 def _identity(goal, source):
@@ -208,7 +214,7 @@ def _authority(value):
 
 def _evidence(value, now):
     try:
-        if not isinstance(value, dict) or set(value) != {"ref", "at"}:
+        if not isinstance(value, dict) or set(value) - {"ref", "at", "source_at", "source_versions"}:
             raise ValueError("expected an observation reference and timestamp")
         ref = _token(value["ref"])
         if re.split(r"[:_-]", ref, maxsplit=1)[0].casefold() in _NON_OBSERVATION_REFS:
@@ -216,9 +222,20 @@ def _evidence(value, now):
         at = _timestamp(value["at"])
         if at > now:
             raise ValueError("future observation")
+        evidence = {"ref": ref, "at": at.isoformat()}
+        if "source_at" in value:
+            source_at = _timestamp(value["source_at"])
+            if source_at > at:
+                raise ValueError("future source item")
+            evidence["source_at"] = source_at.isoformat()
+        if "source_versions" in value:
+            versions = value["source_versions"]
+            if "source_at" not in evidence or not isinstance(versions, list) or not versions:
+                raise ValueError("source item versions require a source date")
+            evidence["source_versions"] = sorted({_token(version) for version in versions})
     except (KeyError, TypeError, ValueError) as exc:
         raise RenewalNeedsFreshEvidence("a dated observation reference is required") from exc
-    return {"ref": ref, "at": at.isoformat()}
+    return evidence
 
 
 def _active(record, now):
@@ -232,13 +249,31 @@ def _inferred_cap_reached(records, now):
 
 
 def check_adoption(records, *, url, run, now):
+    lapsed = []
     for row in records:
         existing_url = row["source"]["url"]
         if existing_url and canonical_source_url(existing_url) == url:
-            raise AdoptionRefused("already_watched", lease_id=row["id"])
+            if _active(row, now):
+                raise AdoptionRefused("already_watched", lease_id=row["id"])
+            lapsed.append(row)
     if (sum(row.get("adoption_run") == run for row in records) >= MAX_ADOPTIONS_PER_RUN
             or _inferred_cap_reached(records, now)):
         raise AdoptionRefused("adoption_budget_reached")
+    if lapsed:
+        return max(lapsed, key=lambda row: (
+            source_reviewable(row, now), row["renewed_at"], row["id"]))
+    return None
+
+
+def source_reviewable(record, now) -> bool:
+    if (record["origin"] != "inferred" or not record["source"]["url"]
+            or record.get("dismissed_by") or record.get("lapse_reason") == "owner_correction"):
+        return False
+    deadline = _timestamp(record["deadline"])
+    if not _active(record, now):
+        return deadline <= now
+    return (deadline <= now + EXPIRY_RESERVATION
+            or record["granted_at"] == record["renewed_at"])
 
 
 def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now,
@@ -282,14 +317,28 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
         same_tick_pin = origin == "owner" and (pin or action == "revive") and observed_at == fresh_after
         if observed_at <= fresh_after and not same_tick_pin:
             raise RenewalNeedsFreshEvidence("observation must be newer than the last renewal")
+        if "source_at" in evidence:
+            old = prior["evidence"]
+            prior_source_at = _timestamp(old.get("source_at", old["at"]))
+            source_at = _timestamp(evidence["source_at"])
+            if source_at < prior_source_at:
+                raise RenewalNeedsFreshEvidence("the source has no newer dated item")
+            if source_at == prior_source_at:
+                seen = set(old.get("source_versions", []))
+                read = set(evidence.get("source_versions", []))
+                if not seen or not read - seen:
+                    raise RenewalNeedsFreshEvidence("the source has no newer dated item")
+                # A feed may add and remove entries with the same date. Keep
+                # their versions until a more recent date supersedes them.
+                evidence["source_versions"] = sorted(seen | read)
         if (action == "renew") != _active(prior, now):
-            raise LeaseError("renew requires an active lease and revive requires a lapsed lease")
+            raise LeaseNotReviewable("renew requires an active lease and revive requires a lapsed lease")
     if type(horizon_days) is not int or horizon_days <= 0:
         raise LeaseError("horizon_days must be a positive integer")
     deadline = now + timedelta(days=horizon_days)
     if (action == "renew" and origin == "inferred"
             and deadline <= _timestamp(prior["deadline"])):
-        raise LeaseError("renewal must extend the deadline")
+        raise LeaseNotReviewable("renewal must extend the deadline")
     if origin == "inferred" and action != "renew" and _inferred_cap_reached(data["leases"].values(), now):
         raise LeaseError("active inferred lease cap reached")
     record = {
@@ -314,31 +363,49 @@ def _record(data, record):
 
 def upsert_lease(store, *, action, goal, source, evidence, authority, horizon_days, now=None,
                  revision=None, judgement="source observation", private_context=None,
-                 adoption_run=None) -> dict:
+                 adoption_run=None, renewal_run=None) -> dict:
     """Mutate one lease. Pass the document revision from lease_state for CAS.
 
-    A renewal of an expired lease is an explicit revive. Use renew_for_wake
-    when evaluating multiple renewal candidates in the same wake.
+    A renewal of an expired lease is an explicit revive. The host execution
+    reference shares the renewal budget across individual tool calls.
     """
     now = _now(store, now)
     with _writer(store) as (directory, data):
         _check_revision(data, revision)
         goal = public_lease_text(goal, private_context=private_context)
         source = _source(source)
+        lease_id = _identity(goal, source)
+        prior = data["leases"].get(lease_id)
         if adoption_run is not None:
             adoption_run = _token(adoption_run)
-            if action != "grant" or not source["url"] or authority != ADOPTION_AUTHORITY:
-                raise LeaseError("adoption requires a public discovery grant")
-            check_adoption(data["leases"].values(), url=canonical_source_url(source["url"]),
-                           run=adoption_run, now=now)
+            if action not in {"grant", "revive"} or not source["url"] or authority != ADOPTION_AUTHORITY:
+                raise LeaseError("adoption requires a public discovery grant or revival")
+            lapsed = check_adoption(data["leases"].values(), url=canonical_source_url(source["url"]),
+                                    run=adoption_run, now=now)
+            if (action == "grant" and lapsed is not None
+                    or action == "revive" and (prior is None or lapsed is not prior)):
+                raise LeaseConflict("source adoption changed during the read")
+        if renewal_run is not None:
+            renewal_run = _token(renewal_run)
+            if prior is None:
+                raise LeaseNotFound(lease_id)
+            if action not in {"renew", "revive"} or not source_reviewable(prior, now):
+                raise LeaseNotReviewable(lease_id)
+            used = _renewals_in_run(data, renewal_run)
+            if used >= MAX_INFERRED_RENEWALS:
+                raise RenewalBudgetExhausted([lease_id])
         record = _transition(
             data, action=action, goal=goal, source=source, evidence=evidence,
             authority=authority, horizon_days=horizon_days, now=now,
-            judgement=public_lease_text(judgement, private_context=private_context),
+            judgement=public_lease_text(judgement, private_context=private_context, min_words=1),
         )
-        if record is not data["leases"].get(record["id"]):
+        if record is prior and renewal_run is not None:
+            raise RenewalNeedsFreshEvidence("observation reference already used")
+        if record is not prior:
             if adoption_run is not None:
                 record["adoption_run"] = adoption_run
+            if renewal_run is not None:
+                data.setdefault("renewal_runs", {})[renewal_run] = used + 1
             _record(data, record)
             _commit(directory, data, [record])
         return record
@@ -412,6 +479,17 @@ def _read_store(store):
         except FileNotFoundError:
             return _empty()
     return _validate_document(store.load(LEASE_FILE, _empty(), strict=True))
+
+
+def _renewals_in_run(data, run):
+    used = data.get("renewal_runs", {}).get(run, 0)
+    if type(used) is not int or not 0 <= used <= MAX_INFERRED_RENEWALS:
+        raise CorruptStateError(f"{LEASE_FILE}: invalid renewal count")
+    return used
+
+
+def renewals_in_run(store, run) -> int:
+    return _renewals_in_run(_read_store(store), run)
 
 
 def count_owner_pins_for_reference(store, reference) -> int:
