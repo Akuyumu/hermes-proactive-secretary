@@ -31,6 +31,21 @@ def test_extract_argument_is_not_certifiable(env):
     assert env.calls == []
 
 
+def test_uncanonicalisable_target_makes_the_receipt_ineligible(env):
+    page = "https://wind.example/reports"
+    receipt = _extract_receipt(env, [page, "https://wind.example:not-a-port/"], [{
+        "url": page, "content": f"[Wind forecast]({URL})",
+    }])
+    assert search.journaled_read(env.store, receipt, with_reason=True) == (
+        {}, set(), "uncanonicalisable_target")
+    result = env.adopt(receipt)
+    assert result["ok"] is False
+    assert result["status"] == result["error_class"] == "provenance_not_eligible"
+    assert result["reason"] == "uncanonicalisable_target"
+    assert "uncanonicalis" in result["message"].lower()
+    assert env.calls == []
+
+
 def _assert_ineligible(result, reason):
     assert result["ok"] is False
     assert result["status"] == result["error_class"] == "provenance_not_eligible"

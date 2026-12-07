@@ -34,8 +34,6 @@ _TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}")
 _NON_OBSERVATION_REFS = {"fetch", "http", "transport", "memory", "rationale", "success", "ok"}
 _SENTENCE_PUNCTUATION = ".,;:!?"
 _ENCLOSING_QUOTES = "\"'“”‘’„‟‚‛«»‹›「」『』"
-_DOT_BEFORE_WORD = re.compile(r"\.(?=\w)")
-_DOT_SENTINEL = "\ue000"
 
 
 class LeaseError(ValueError):
@@ -196,11 +194,13 @@ def public_lease_text(text, *, private_context=None, min_words=2):
 def canonical_interest_label(text: str) -> str:
     """Return the comparison key for an interest label.
 
-    Meaning-bearing punctuation (``#``, ``+``, ``&``, internal ``-``/``_`` and
-    a dot before a word character, as in ``node.js`` or ``.NET``) is kept. Only
-    enclosing quotes and sentence-level trailing punctuation are removed.
+    Only canonical composition is applied; compatibility characters keep their
+    content. Meaning-bearing punctuation (``#``, ``+``, ``&``, internal
+    ``-``/``_`` and a dot before a word character, as in ``node.js`` or
+    ``.NET``) is kept. Only enclosing quotes and sentence-level trailing
+    punctuation are removed.
     """
-    label = normalize("NFKC", text).strip()
+    label = normalize("NFC", text).strip()
     while label:
         trimmed = label.strip(_ENCLOSING_QUOTES).strip()
         if trimmed and trimmed[-1] in _SENTENCE_PUNCTUATION:
@@ -212,10 +212,12 @@ def canonical_interest_label(text: str) -> str:
 
 
 def canonical_interest_variant(text: str) -> str:
-    """Return a key with sentence punctuation the owner typed removed."""
-    label = _DOT_BEFORE_WORD.sub(_DOT_SENTINEL, normalize("NFKC", text))
-    label = "".join(" " if char in _SENTENCE_PUNCTUATION else char for char in label)
-    return canonical_interest_label(label.replace(_DOT_SENTINEL, "."))
+    """Return a key that differs from the spoken label only by trailing punctuation.
+
+    Internal punctuation is part of the identity and is never replaced or
+    rewritten.
+    """
+    return canonical_interest_label(text)
 
 
 def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> str:
@@ -226,38 +228,43 @@ def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> st
         raise SearchInputError("text_too_long")
     if any(category(char) in {"Cc", "Cf", "Cs"} for char in raw):
         raise SearchInputError("control_character")
-    normalized = normalize("NFKC", raw)
+    normalized = normalize("NFC", raw)
     if _IDENTIFIER_RE.search(normalized) or re.search(r"\b(?:https?|ftp|file|data|mailto|tel):", normalized, re.I):
         raise SearchInputError("not_public_text")
     if not _WORD_RE.search(normalized):
         raise SearchInputError("too_few_public_words")
     phrases = _four_word_phrases(normalized)
     if phrases and any(
-        phrases & _four_word_phrases(normalize("NFKC", entry)) for entry in private_context or ()
+        phrases & _four_word_phrases(normalize("NFC", entry)) for entry in private_context or ()
     ):
         raise SearchInputError("private_phrase_copied")
     return " ".join(raw.split())
 
 
+def _identity_tuple(goal, source):
+    return (canonical_interest_label(goal), source["kind"], source["url"])
+
+
 def _identity(goal, source):
-    payload = json.dumps([canonical_interest_label(goal), source["kind"], source["url"]])
+    payload = json.dumps(list(_identity_tuple(goal, source)))
     return "lease_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
 
 
 def _new_identity(data, goal, source):
-    """Return an id not already held by a different canonical goal.
+    """Return an id not already held by a different full identity.
 
     A row stored before the punctuation fix can occupy the id that today's
-    canonical label derives. A suffix from the canonical goal keeps the old
-    row intact and lets a re-grant of the same goal find the same new id.
+    canonical tuple derives. A suffix from the full ``(goal, kind, url)`` tuple
+    keeps the old row intact and lets a re-grant of the same identity find the
+    same new id.
     """
     base = _identity(goal, source)
-    wanted = canonical_interest_label(goal)
-    digest = hashlib.sha256(wanted.encode()).hexdigest()
+    wanted = _identity_tuple(goal, source)
+    digest = hashlib.sha256(json.dumps(list(wanted)).encode()).hexdigest()
     for suffix in ("", *(digest[:length] for length in (8, 16, 32, 64))):
         candidate = f"{base}_{suffix}" if suffix else base
         record = data["leases"].get(candidate)
-        if record is None or canonical_interest_label(record["goal"]) == wanted:
+        if record is None or _identity_tuple(record["goal"], record["source"]) == wanted:
             return candidate
     raise LeaseError("lease identity collision")
 
@@ -482,8 +489,9 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
 def _record(data, record):
     existing = data["leases"].get(record["id"])
     if (existing is not None
-            and canonical_interest_label(existing["goal"]) != canonical_interest_label(record["goal"])):
-        raise LeaseError("lease id already belongs to a different goal")
+            and _identity_tuple(existing["goal"], existing["source"])
+            != _identity_tuple(record["goal"], record["source"])):
+        raise LeaseError("lease id already belongs to a different source identity")
     data["leases"][record["id"]] = record
     evidence = record["evidence"]
     data["observations"].setdefault(record["id"], {})[evidence["ref"]] = evidence["at"]

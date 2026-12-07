@@ -12,7 +12,7 @@ from secretary.secretary_conversation import make_pre_llm_hook
 
 def test_canonical_label_keeps_numbers_and_words():
     canonical = leases.canonical_interest_label
-    assert canonical('  “Ａpollo　１１  News!”  ') == "apollo 11 news"
+    assert canonical('  “Apollo　11  News!”  ') == "apollo 11 news"
     assert canonical("'Straße \t 9 updates'.") == "strasse 9 updates"
     assert canonical("Apollo 11 news") != canonical("Apollo news")
 
@@ -38,7 +38,7 @@ def test_named_tool_dismissal_keeps_similar_pin(foreground):
     numbered = _pin(store, "Apollo 11 News")
     plain = _pin(store, "Apollo News")
 
-    result = call("I don't want to see “APOLLO １１ news!”.", interest="apollo 11 news")
+    result = call("I don't want to see “APOLLO 11 news!”.", interest="apollo 11 news")
 
     assert result["lease_ids"] == [numbered["id"]]
     rows = leases.lease_state(store)["leases"]
@@ -105,7 +105,7 @@ def test_ambiguous_target_refuses_and_mutates_nothing(foreground):
 def test_import_deduplicates_canonical_labels(foreground):
     store, _, _ = foreground
     result = legacy_topics.migrate_topics(
-        store, config={"topics": ["Apollo 11 News", "“APOLLO １１ news!”.", "Apollo News"]})
+        store, config={"topics": ["Apollo 11 News", "“APOLLO 11 news!”.", "Apollo News"]})
     assert [entry["topic"] for entry in result["migrated"]] == ["Apollo 11 News", "Apollo News"]
     assert [entry["reason"] for entry in result["skipped"]] == ["duplicate"]
     assert leases.lease_state(store)["pinned"] == 2
@@ -218,10 +218,39 @@ def test_sentence_punctuation_the_owner_adds_still_matches(foreground):
 
     pin = leases.record_owner_interest(
         store, goal="Learning C#", reference="conversation:repin")[0]
-    result = call("I don't want to see Learning, C#.", interest="Learning C#",
-                  turn_id="added-comma")
+    result = call("I don't want to see Learning C#...", interest="Learning C#",
+                  turn_id="trailing-punctuation-again")
     assert result["lease_ids"] == [pin["id"]]
-    assert result["matched_by"] == "label_variant"
+
+
+def test_internal_punctuation_is_never_a_label_variant(foreground):
+    store, _, call = foreground
+    stored = _pin(store, "Model A B")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    assert leases.canonical_interest_variant("Model A:B") == "model a:b"
+    assert leases.canonical_interest_variant("Model A:B.") == "model a:b"
+
+    result = call("I don't want to see Model A:B.", interest="Model A:B",
+                  turn_id="internal-colon")
+    assert result["error"] == "interest_not_found"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+    assert leases.lease_state(store)["leases"][stored["id"]] == stored
+
+
+def test_nfc_keeps_compatibility_content_distinct(foreground):
+    canonical = leases.canonical_interest_label
+    assert canonical("Learning m²") == "learning m²"
+    assert canonical("Learning m2") == "learning m2"
+    assert canonical("Learning m²") != canonical("Learning m2")
+
+    store, _, _ = foreground
+    superscript = _pin(store, "Learning m²")
+    plain = _pin(store, "Learning m2")
+    assert superscript["id"] != plain["id"]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[superscript["id"]]["goal"] == "Learning m²"
+    assert rows[plain["id"]]["goal"] == "Learning m2"
 
 
 def test_variant_match_never_overrides_an_exact_match_for_another_pin(foreground):

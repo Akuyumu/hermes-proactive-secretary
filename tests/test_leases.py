@@ -1,6 +1,7 @@
 """Offline lifecycle and owner-turn tests for source leases."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import socket
@@ -354,7 +355,7 @@ def test_lease_goal_comparison_preserves_numbers_and_display_casing(store):
     record = leases.upsert_lease(store, **_request(store, goal=goal))
     actual = leases.LeaseSelection(store, store.clock.now())
     assert record["goal"] == goal
-    assert actual.goal_status("“apollo  １１ news!”") is True
+    assert actual.goal_status("“apollo  11 news!”") is True
     assert actual.goal_status("Apollo news") is None
     _advance(store, 1)
     renewed = leases.upsert_lease(
@@ -406,6 +407,41 @@ def test_pre_upgrade_id_is_never_reused_for_a_different_goal(store):
     assert again == []
     assert set(leases.lease_state(store)["leases"]) == {old_id, plain["id"]}
 
+
+
+def test_legacy_suffix_is_never_reused_for_a_different_source_identity(store):
+    goal = "coastal wind forecasts"
+    other_source = {"kind": "rss", "url": "https://wind.example/other.xml"}
+    base = leases._identity(goal, leases._OWNER_SOURCE)
+    old_suffix = hashlib.sha256(leases.canonical_interest_label(goal).encode()).hexdigest()[:8]
+    old_id = f"{base}_{old_suffix}"
+    data = leases._empty()
+    data["leases"][base] = {"id": base, "goal": "Learning C#", "source": leases._OWNER_SOURCE}
+    data["leases"][old_id] = {"id": old_id, "goal": goal, "source": other_source}
+    store.save(leases.LEASE_FILE, data)
+
+    record = leases.record_owner_interest(
+        store, goal=goal, reference="owner:new-source-identity")[0]
+
+    assert record["id"] not in {base, old_id}
+    rows = json.loads(_path(store).read_text())["leases"]
+    assert set(rows) == {base, old_id, record["id"]}
+    assert rows[old_id]["source"] == other_source
+    assert rows[record["id"]]["source"] == leases._OWNER_SOURCE
+
+
+def test_collision_suffix_and_guard_use_the_full_identity_tuple(store, monkeypatch):
+    monkeypatch.setattr(leases, "_identity", lambda goal, source: "lease_collision")
+    first = leases.upsert_lease(store, **_request(
+        store, source={"kind": "rss", "url": "https://wind.example/first.xml"}))
+    second = leases.upsert_lease(store, **_request(
+        store, source={"kind": "rss", "url": "https://wind.example/second.xml"},
+        ref="observation-2"))
+
+    assert first["id"] != second["id"]
+    rows = leases.lease_state(store)["leases"]
+    assert rows[first["id"]] == first
+    assert rows[second["id"]] == second
 
 
 def test_stored_goal_contains_no_private_identifiers(store):

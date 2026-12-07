@@ -17,6 +17,7 @@ from proactive_pilot.discovery_search import (
     LEASED_READ,
     SEARCH_RESULT,
     SearchInputError,
+    canonical_url_ref,
     journaled_read,
     receipt_urls,
     record_public_read,
@@ -68,8 +69,10 @@ def _discovery_active(store, ctx):
     return loaded.config["adaptive"]["mode"] == "active"
 
 
-def _refused(code, *, message=None):
+def _refused(code, *, message=None, reason=None):
     result = {"ok": False, "status": code, "error_class": code}
+    if reason:
+        result["reason"] = reason
     if message:
         result["message"] = message
     return result
@@ -104,7 +107,11 @@ def _dispatch(args, ctx, *, session_id):
     now = store.clock.now()
     records = leases.lease_state(store, now=now)["leases"].values()
     receipt = args["evidence_receipt"]
-    refs, excluded = journaled_read(store, receipt)
+    refs, excluded, ineligible = journaled_read(store, receipt, with_reason=True)
+    if ineligible:
+        return _refused("provenance_not_eligible", reason=ineligible, message=(
+            "This read cannot be used because one of its targets is uncanonicalisable "
+            "(uncanonicalisable_target)."))
     cached_reads = [] if refs or excluded else list(publicfeeds.iter_leased_reads(store, records, {receipt}))
     if not refs and not excluded and not cached_reads:
         return _refused("evidence_unknown")
@@ -112,7 +119,10 @@ def _dispatch(args, ctx, *, session_id):
         url = discovery.adoption_url(args["url"])
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
-    ref = hashlib.sha256(url.encode()).hexdigest()
+    try:
+        ref = canonical_url_ref(url)
+    except ValueError:
+        return _refused("url_rejected")
     read_sources = {source for _, source, urls in cached_reads if ref in receipt_urls(urls)}
     provenance = LEASED_READ if read_sources else refs.get(ref)
     if (ref in excluded or excluded.intersection(receipt_urls([url], for_exclusion=True))
@@ -240,7 +250,16 @@ def _public_read_result(ctx, *, tool_name, result, status, args=None, **_kwargs)
                 return None
             urls = [row.get("url") for row in rows[:50] if isinstance(row, dict)]
             query = args.get("query") if isinstance(args, dict) else None
-            targets = (body.get("url"), query.strip() if isinstance(query, str) else None)
+            targets = [body.get("url")]
+            if isinstance(query, str) and query.strip():
+                requested = query.strip()
+                try:
+                    canonical_url_ref(requested)
+                except ValueError:
+                    if "://" in requested or requested.startswith("//"):
+                        targets.append(requested)
+                else:
+                    targets.append(requested)
             provenance = SEARCH_RESULT
         else:
             if not isinstance(args, dict) or not isinstance(args.get("urls"), list):
