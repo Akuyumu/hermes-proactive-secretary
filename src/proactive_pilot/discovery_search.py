@@ -10,7 +10,7 @@ import stat
 from collections import deque
 from datetime import datetime
 from unicodedata import normalize
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import unquote_to_bytes, unquote_plus, urlsplit
 from uuid import uuid4
 
 from .discovery import DiscoveryRejected, vet_discovered_url
@@ -32,6 +32,8 @@ FOUND_IN_CONTENT = "found_in_content"
 LEASED_READ = "leased_read"
 _URL_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 _PERCENT_ENCODED = re.compile(r"%([0-9A-Fa-f]{2})")
+_PERCENT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_KEY_DIGEST_SCHEME = "v2:"
 _WORD_RE = re.compile(r"[^\W_]+")
 _IDENTIFIER_RE = re.compile(
     r"(?:\b[a-z][a-z0-9+.-]*:)?//\S+"
@@ -95,6 +97,62 @@ def _normalize_percent_encoding(text: str) -> str:
     return _PERCENT_ENCODED.sub(replace, text)
 
 
+def _decode_escaped_run(encoded: str) -> str:
+    """Decode one run of percent escapes, keeping non-UTF-8 octets encoded."""
+    data = unquote_to_bytes(encoded)
+    parts = []
+    index = 0
+    while index < len(data):
+        byte = data[index]
+        if byte < 0x80:
+            parts.append(chr(byte))
+            index += 1
+            continue
+        if 0xC2 <= byte <= 0xDF:
+            length = 2
+        elif 0xE0 <= byte <= 0xEF:
+            length = 3
+        elif 0xF0 <= byte <= 0xF4:
+            length = 4
+        else:
+            parts.append(encoded[index * 3:index * 3 + 3])
+            index += 1
+            continue
+        candidate = data[index:index + length]
+        try:
+            parts.append(candidate.decode("utf-8", errors="strict"))
+        except UnicodeDecodeError:
+            parts.append(encoded[index * 3:index * 3 + 3])
+            index += 1
+        else:
+            index += length
+    return "".join(parts)
+
+
+def _unquote_preserving_invalid(text: str) -> str:
+    """Decode UTF-8 escapes while preserving octets that are not UTF-8."""
+    parts = []
+    cursor = 0
+    for match in _PERCENT_RUN.finditer(text):
+        parts.append(text[cursor:match.start()])
+        parts.append(_decode_escaped_run(match.group(0)))
+        cursor = match.end()
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _lower_preserving_escapes(text: str) -> str:
+    """Lowercase text without changing any remaining percent escapes."""
+    parts = []
+    cursor = 0
+    for match in _PERCENT_ENCODED.finditer(text):
+        parts.append(text[cursor:match.start()].lower())
+        parts.append(match.group(0))
+        cursor = match.end()
+    parts.append(text[cursor:].lower())
+    return "".join(parts)
+
+
 def _remove_dot_segments(path: str) -> str:
     """Resolve ``.`` and ``..`` path segments as RFC 3986 section 5.2.4 says."""
     remaining = path
@@ -135,7 +193,7 @@ def _canonical_url(url: str, *, echo: bool) -> str:
     host_text = parsed.hostname or ""
     try:
         if echo:
-            host_text = unquote(host_text, encoding="utf-8", errors="strict")
+            host_text = _unquote_preserving_invalid(host_text)
         else:
             host_text = _normalize_percent_encoding(host_text)
     except UnicodeError as exc:
@@ -163,31 +221,30 @@ def _canonical_url(url: str, *, echo: bool) -> str:
     if port is not None and port != default_port:
         host = f"{host}:{port}"
         scheme = parsed.scheme
-    try:
-        if echo:
-            query = unquote(parsed.query, encoding="utf-8", errors="strict")
-        else:
-            query = _normalize_percent_encoding(parsed.query)
-    except UnicodeError as exc:
-        raise ValueError("expected a web URL") from exc
-    params = []
-    for param in query.split("&"):
-        key = unquote_plus(param.partition("=")[0]).lower()
-        if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
-            params.append(param)
-    try:
-        if echo:
-            path = unquote(parsed.path, encoding="utf-8", errors="strict")
-            path = normalize("NFC", path).lower()
-        else:
-            path = _normalize_percent_encoding(parsed.path)
-    except UnicodeError as exc:
-        raise ValueError("expected a web URL") from exc
+    if echo:
+        query = _unquote_preserving_invalid(parsed.query)
+        params = []
+        for param in query.split("&"):
+            key = unquote_plus(param.partition("=")[0]).lower()
+            if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
+                params.append(param)
+        query = "&".join(params)
+    else:
+        # A grant binds the exact address observed, including query order,
+        # spelling and encoding. Tracking-parameter stripping is denial-only.
+        query = parsed.query
+    if echo:
+        path = _unquote_preserving_invalid(parsed.path)
+        path = _lower_preserving_escapes(normalize("NFC", path))
+    else:
+        path = _normalize_percent_encoding(parsed.path)
     path = _remove_dot_segments(path)
     if echo:
         path = path.rstrip("/")
+    elif not path:
+        path = "/"
     return parsed._replace(scheme=scheme, netloc=host, path=path,
-                           query="&".join(params), fragment="").geturl()
+                           query=query, fragment="").geturl()
 
 
 def resource_key(url: str) -> str:
@@ -201,11 +258,13 @@ def echo_key(url: str) -> str:
 
 
 def resource_key_ref(url: str) -> str:
-    return hashlib.sha256(resource_key(url).encode()).hexdigest()
+    digest = hashlib.sha256(resource_key(url).encode()).hexdigest()
+    return f"{_KEY_DIGEST_SCHEME}{digest}"
 
 
 def echo_key_ref(url: str) -> str:
-    return hashlib.sha256(echo_key(url).encode()).hexdigest()
+    digest = hashlib.sha256(echo_key(url).encode()).hexdigest()
+    return f"{_KEY_DIGEST_SCHEME}{digest}"
 
 
 def canonical_url(url: str) -> str:

@@ -174,6 +174,51 @@ def test_resource_key_keeps_host_and_path_identity_strict():
         "https://wind.example/other.xml")
 
 
+def test_unversioned_grant_digest_from_an_older_release_grants_nothing(env):
+    legacy = hashlib.sha256(search.resource_key(URL).encode()).hexdigest()
+    search._append_journal(env.store.root / search.JOURNAL_NAME, {
+        "receipt": "older-release", "outcome": "completed", "route": "native_web_search",
+        "url_refs": {legacy: search.SEARCH_RESULT},
+    })
+
+    assert search.receipt_urls([URL]) == [f"v2:{legacy}"]
+    assert env.adopt("older-release")["status"] == "evidence_unknown"
+    assert env.calls == []
+    assert leases.lease_state(env.store)["leases"] == {}
+
+
+def test_resource_key_preserves_the_query_for_a_grant():
+    assert search.resource_key("https://wind.example/x?ref=one") != search.resource_key(
+        "https://wind.example/x?ref=two")
+    assert search.resource_key("https://wind.example/x?b=2&a=1") != search.resource_key(
+        "https://wind.example/x?a=1&b=2")
+
+
+def test_resource_key_preserves_path_case_and_encoded_delimiters():
+    assert search.resource_key("https://wind.example/Forecast") != search.resource_key(
+        "https://wind.example/forecast")
+    assert search.resource_key("https://wind.example/a%2Fb") != search.resource_key(
+        "https://wind.example/a/b")
+    assert search.resource_key("https://wind.example/?x=a%26b=c") != search.resource_key(
+        "https://wind.example/?x=a&b=c")
+
+
+def test_resource_key_treats_an_empty_path_as_root_and_keeps_a_trailing_slash():
+    assert search.resource_key("https://wind.example") == search.resource_key(
+        "https://wind.example/")
+    assert search.resource_key("https://wind.example/x/") != search.resource_key(
+        "https://wind.example/x")
+
+
+def test_non_utf8_escaped_octet_still_grants_the_observed_url(env):
+    url = "https://wind.example/%FF"
+    receipt = search_hit(env.store, url)
+
+    assert search.echo_key(url) == url
+    assert env.adopt(receipt, url)["status"] == "adopted"
+    assert [called for called, _ in env.calls] == [url]
+
+
 def test_link_found_inside_fetched_content_is_adoptable(env):
     page = "https://wind.example/reports/daily"
     html_link = "https://wind.example/tides.xml"

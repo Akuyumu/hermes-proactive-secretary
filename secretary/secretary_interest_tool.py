@@ -242,7 +242,7 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
                     and leases.interest_alias(spoken_goal) != leases.interest_alias(interest)):
                 return _refused("interest_not_found")
             goal = spoken_goal
-        _, matched_by = leases.resolve_interest_label_match(
+        existing_pin, matched_by = leases.resolve_interest_label_match(
             leases.lease_state(store, now=now)["leases"].values(), goal)
         if other_request and replacement is None:
             return _refused("replacement_not_named")
@@ -278,6 +278,12 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
               "lease_ids": [record["id"] for record in changed]}
     if matched_by == "alias":
         result.update({"match": "alias", "matched": "alias", "matched_by": "alias"})
+        if (action == "keep" and existing_pin is not None
+                and existing_pin["source"] == {"kind": "owner_statement", "url": ""}):
+            if not changed:
+                result["lease_ids"] = [existing_pin["id"]]
+            note = f"already watching {existing_pin['goal']}, matched by case"
+            result.update({"lease_id": existing_pin["id"], "message": note, "note": note})
     return result
 
 

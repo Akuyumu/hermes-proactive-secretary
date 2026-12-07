@@ -281,6 +281,19 @@ def test_case_only_target_matches_by_alias_and_is_labelled(foreground):
     assert row["origin"] == "inferred"
 
 
+def test_case_variant_creation_reports_the_existing_pin(foreground):
+    store, _, call = foreground
+    pin = _pin(store, "Learning NET")
+
+    result = call("Can you watch learning NET again?", action="keep",
+                  interest="learning NET", turn_id="case-creation")
+
+    assert result["lease_ids"] == [pin["id"]]
+    assert result["lease_id"] == pin["id"]
+    assert "already watching Learning NET, matched by case" in result["message"]
+    assert list(leases.lease_state(store)["leases"]) == [pin["id"]]
+
+
 def test_nfc_keeps_compatibility_content_distinct(foreground):
     canonical = leases.canonical_interest_label
     assert canonical("Learning m²") == "learning m²"

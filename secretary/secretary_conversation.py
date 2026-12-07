@@ -514,11 +514,12 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
         return
     turn_key = turn_id or f"{now.isoformat()}|{text}"
     reference = "conversation:" + hashlib.sha256(f"{session_id}|{turn_key}".encode()).hexdigest()
+    matched_pin = None
     matched_by = "exact"
     try:
         owner_rows = [row for row in lease_state(store, now=now)["leases"].values()
                       if row["source"] == {"kind": "owner_statement", "url": ""}]
-        _, matched_by = resolve_interest_label_match(owner_rows, goal)
+        matched_pin, matched_by = resolve_interest_label_match(owner_rows, goal)
     except (LeaseAmbiguous, LeaseNotFound):
         pass
     try:
@@ -526,6 +527,8 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
                               withdraw=withdraw, require_existing=withdraw, replacement=replacement)
     except (LeaseAmbiguous, LeaseNotFound) as exc:
         return str(exc)
+    if not withdraw and matched_by == "alias" and matched_pin is not None:
+        return f"already watching {matched_pin['goal']}, matched by case"
     return "alias" if matched_by == "alias" else None
 
 
@@ -564,6 +567,8 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
             _LOG.error("Could not record owner interest (%s)", type(exc).__name__)
         if interest_result == "alias":
             interest_guidance = "Interest change matched by case only (alias)."
+        elif interest_result and interest_result.startswith("already watching "):
+            interest_guidance = interest_result
         else:
             interest_guidance = (f"Interest change refused ({interest_result})."
                                  if interest_result else None)
