@@ -34,7 +34,7 @@ _TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}")
 _NON_OBSERVATION_REFS = {"fetch", "http", "transport", "memory", "rationale", "success", "ok"}
 _SENTENCE_PUNCTUATION = ".,;:!?"
 _ENCLOSING_QUOTES = "\"'“”‘’„‟‚‛«»‹›「」『』"
-_INTERNAL_DOT = re.compile(r"(?<=\w)\.(?=\w)")
+_DOT_BEFORE_WORD = re.compile(r"\.(?=\w)")
 _DOT_SENTINEL = "\ue000"
 
 
@@ -197,7 +197,7 @@ def canonical_interest_label(text: str) -> str:
     """Return the comparison key for an interest label.
 
     Meaning-bearing punctuation (``#``, ``+``, ``&``, internal ``-``/``_`` and
-    a dot joining two word characters, as in ``node.js``) is kept. Only
+    a dot before a word character, as in ``node.js`` or ``.NET``) is kept. Only
     enclosing quotes and sentence-level trailing punctuation are removed.
     """
     label = normalize("NFKC", text).strip()
@@ -213,7 +213,7 @@ def canonical_interest_label(text: str) -> str:
 
 def canonical_interest_variant(text: str) -> str:
     """Return a key with sentence punctuation the owner typed removed."""
-    label = _INTERNAL_DOT.sub(_DOT_SENTINEL, normalize("NFKC", text))
+    label = _DOT_BEFORE_WORD.sub(_DOT_SENTINEL, normalize("NFKC", text))
     label = "".join(" " if char in _SENTENCE_PUNCTUATION else char for char in label)
     return canonical_interest_label(label.replace(_DOT_SENTINEL, "."))
 
@@ -242,6 +242,24 @@ def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> st
 def _identity(goal, source):
     payload = json.dumps([canonical_interest_label(goal), source["kind"], source["url"]])
     return "lease_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
+def _new_identity(data, goal, source):
+    """Return an id not already held by a different canonical goal.
+
+    A row stored before the punctuation fix can occupy the id that today's
+    canonical label derives. A suffix from the canonical goal keeps the old
+    row intact and lets a re-grant of the same goal find the same new id.
+    """
+    base = _identity(goal, source)
+    wanted = canonical_interest_label(goal)
+    digest = hashlib.sha256(wanted.encode()).hexdigest()
+    for suffix in ("", *(digest[:length] for length in (8, 16, 32, 64))):
+        candidate = f"{base}_{suffix}" if suffix else base
+        record = data["leases"].get(candidate)
+        if record is None or canonical_interest_label(record["goal"]) == wanted:
+            return candidate
+    raise LeaseError("lease identity collision")
 
 
 def _matching_leases(records, goal, *, key=canonical_interest_label):
@@ -385,7 +403,7 @@ def source_reviewable(record, now) -> bool:
 
 def _transition(data, *, action, goal, source, evidence, authority, horizon_days, judgement, now,
                 prior, pin=False):
-    lease_id = prior["id"] if prior else _identity(goal, source)
+    lease_id = prior["id"] if prior else _new_identity(data, goal, source)
     if action == "lapse":
         if prior is None:
             raise LeaseError("lease does not exist")
@@ -462,6 +480,10 @@ def _transition(data, *, action, goal, source, evidence, authority, horizon_days
 
 
 def _record(data, record):
+    existing = data["leases"].get(record["id"])
+    if (existing is not None
+            and canonical_interest_label(existing["goal"]) != canonical_interest_label(record["goal"])):
+        raise LeaseError("lease id already belongs to a different goal")
     data["leases"][record["id"]] = record
     evidence = record["evidence"]
     data["observations"].setdefault(record["id"], {})[evidence["ref"]] = evidence["at"]
@@ -723,6 +745,11 @@ class LeaseSelection:
 def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner statement",
               only_new=False, pin_cap=None):
     prior = _source_lease(data, goal, _OWNER_SOURCE, variant=True)
+    if (prior is not None
+            and canonical_interest_label(prior["goal"]) != canonical_interest_label(goal)):
+        # A variant is only a way to address an existing pin; creation uses
+        # the exact identity, so ``.NET`` and ``NET`` remain distinct pins.
+        prior = None
     withdrawals = _withdrawal_keys(data, goal)
     if only_new and (prior is not None or withdrawals):
         return None

@@ -215,100 +215,6 @@ def _host_settings_lock(path):
     return locked()
 
 
-def _host_unsetter(native):
-    """Find an explicit host writer for removing one plugin setting, if any."""
-    from hermes_cli.plugins_context import PluginContext
-
-    if not isinstance(native, PluginContext):
-        return None
-    for name in ("unset_config", "remove_config", "delete_config",
-                 "unset_plugin_setting", "remove_plugin_setting",
-                 "delete_plugin_setting"):
-        method = getattr(native, name, None)
-        if callable(method):
-            return lambda key: method(key)
-
-    modules = []
-    for module_name in ("plugins_state", "plugins_settings", "config"):
-        try:
-            module = __import__(f"hermes_cli.{module_name}", fromlist=["*"])
-        except ImportError:
-            continue
-        modules.append(module)
-    for module in modules:
-        for name in ("unset_plugin_setting", "remove_plugin_setting",
-                     "delete_plugin_setting"):
-            function = getattr(module, name, None)
-            if callable(function):
-                def unset(key, _function=function):
-                    _function(native.plugin_id, tuple(key.split(".")))
-                return unset
-    return None
-
-
-def _remove_host_topics(native, path, inputs, *, lock, unset=None):
-    from hermes_cli import config as host_config, managed_scope
-
-    expected = set(item.identity for item in inputs)
-    if unset is not None:
-        with lock as acquired:
-            if acquired is False:
-                return "cleanup_deferred"
-            raw = host_config.read_user_config_raw(path)
-            sections = list(_host_sections(native, path, raw))
-            if set(item.identity for item in _host_inputs(sections)) != expected:
-                return "stale"
-            targets = []
-            for _, key_path, settings in sections:
-                if _FIELD in settings:
-                    targets.append((key_path, _FIELD, _FIELD))
-                raw_value = settings.get(NATIVE_SETTINGS_KEY, _UNSET)
-                if raw_value is _UNSET:
-                    continue
-                blob = _native_blob(raw_value)
-                if _FIELD not in blob:
-                    continue
-                if isinstance(raw_value, str):
-                    # A JSON string has no host-addressable nested key.
-                    return "cleanup_deferred"
-                targets.append((key_path, NATIVE_SETTINGS_KEY,
-                                f"{NATIVE_SETTINGS_KEY}.{_FIELD}"))
-            for key_path, key, relative in targets:
-                if host_config.is_managed() or managed_scope.is_key_managed(key_path + key):
-                    raise PermissionError("legacy topic settings are managed")
-                unset(relative)
-            after = host_config.read_user_config_raw(path)
-            if _host_inputs(_host_sections(native, path, after)):
-                return "cleanup_deferred"
-        return "removed"
-
-    def read_for_removal(path):
-        raw = host_config.read_user_config_raw(path)
-        sections = list(_host_sections(native, path, raw))
-        fingerprint = tuple(item.identity for item in _host_inputs(sections))
-
-        def remove():
-            for _, key_path, settings in sections:
-                for key in (_FIELD, NATIVE_SETTINGS_KEY):
-                    if key not in settings:
-                        continue
-                    raw_value = settings[key]
-                    blob = _native_blob(raw_value) if key == NATIVE_SETTINGS_KEY else settings
-                    if _FIELD not in blob:
-                        continue
-                    if host_config.is_managed() or managed_scope.is_key_managed(key_path + key):
-                        raise PermissionError("legacy topic settings are managed")
-                    del blob[_FIELD]
-                    if key == NATIVE_SETTINGS_KEY:
-                        settings[key] = json.dumps(blob) if isinstance(raw_value, str) else blob
-            host_config.atomic_config_replace(path, raw)
-
-        return fingerprint, remove
-
-    return remove_if_unchanged(path, tuple(item.identity for item in inputs),
-                               lock=lock, read_for_removal=read_for_removal)
-
-
 def preserve_unmigrated_settings(raw, payload):
     """Carry the opaque retired field across edits until startup can import it."""
     if isinstance(raw, dict) and _FIELD in raw:
@@ -345,15 +251,8 @@ def _remove_settings(native, inputs, handle, *, clean_policy, at):
         host_path = _host_path(native) if source == "native" else None
         lock = _host_settings_lock(host_path) if host_path is not None else None
         if lock is not None and not deferred:
-            unset = _host_unsetter(native)
-            if unset is not None:
-                outcome = _remove_host_topics(native, host_path, items, lock=lock, unset=unset)
-                if outcome == "removed":
-                    return "removed"
-                if outcome == "stale":
-                    return "stale"
-            # No cross-process compare-and-remove: leave the retired value in
-            # place. Nothing reads the field any more, so it stays inert.
+            # The host's setting writer lock is not ours. Leave the retired
+            # value in place; nothing reads the field any more, so it stays inert.
             for item in items:
                 _journal_deferred(handle, seen, item, inputs[0], at,
                                   "no_cross_process_remove")

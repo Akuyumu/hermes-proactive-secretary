@@ -123,6 +123,46 @@ def test_meaning_bearing_punctuation_is_part_of_the_identity():
     assert canonical("Learning C#.") == "learning c#"
 
 
+def test_leading_dot_is_kept_when_it_begins_a_name():
+    canonical = leases.canonical_interest_label
+    variant = leases.canonical_interest_variant
+    assert canonical("Learning .NET") == "learning .net"
+    assert variant("Learning .NET") == "learning .net"
+    assert variant("Learning .NET.") == "learning .net"
+    assert variant("Learning NET") == "learning net"
+    assert variant("Learning .NET") != variant("Learning NET")
+    assert variant("node.js") == "node.js"
+    assert variant("Learning C#.") == "learning c#"
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("Learning .NET", "Learning NET"),
+    ("Learning NET", "Learning .NET"),
+])
+def test_leading_dot_pin_identity_is_distinct_in_either_order(foreground, first, second):
+    store, _, _ = foreground
+    first_pin = _pin(store, first)
+    second_pin = _pin(store, second)
+
+    assert first_pin["id"] != second_pin["id"]
+    rows = leases.lease_state(store)["leases"]
+    assert {rows[first_pin["id"]]["goal"], rows[second_pin["id"]]["goal"]} == {first, second}
+
+
+def test_dismissing_absent_dot_net_leaves_the_net_pin_unchanged(foreground):
+    store, _, call = foreground
+    net = _pin(store, "Learning NET")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    text = "I don't want to see Learning .NET."
+    result = call(text, interest="Learning .NET")
+
+    assert result["error"] == "interest_not_found"
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+    assert leases.lease_state(store)["leases"][net["id"]] == net
+
+
+
 def test_dismissing_plain_c_with_only_csharp_stored_refuses_and_changes_nothing(foreground):
     store, ctx, call = foreground
     pin = _pin(store, "Learning C#")

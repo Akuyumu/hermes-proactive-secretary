@@ -94,11 +94,43 @@ def _normalize_percent_encoding(text: str) -> str:
     return _PERCENT_ENCODED.sub(replace, text)
 
 
+def _remove_dot_segments(path: str) -> str:
+    """Resolve ``.`` and ``..`` path segments as RFC 3986 section 5.2.4 says."""
+    remaining = path
+    output = ""
+    while remaining:
+        if remaining.startswith("../"):
+            remaining = remaining[3:]
+        elif remaining.startswith("./"):
+            remaining = remaining[2:]
+        elif remaining.startswith("/./"):
+            remaining = "/" + remaining[3:]
+        elif remaining == "/.":
+            remaining = "/"
+        elif remaining.startswith("/../"):
+            remaining = "/" + remaining[4:]
+            output = output.rsplit("/", 1)[0]
+        elif remaining == "/..":
+            remaining = "/"
+            output = output.rsplit("/", 1)[0]
+        elif remaining in {".", ".."}:
+            remaining = ""
+        else:
+            boundary = remaining.find("/", 1 if remaining.startswith("/") else 0)
+            if boundary < 0:
+                output += remaining
+                remaining = ""
+            else:
+                output += remaining[:boundary]
+                remaining = remaining[boundary:]
+    return output
+
+
 def canonical_url(u: str) -> str:
     """Normalize URL variants for provenance exclusions."""
     if not isinstance(u, str) or any(char.isspace() for char in u):
         raise ValueError("expected a web URL")
-    parsed = urlsplit(u)
+    parsed = urlsplit(_normalize_percent_encoding(u))
     host = canonical_host(parsed.hostname).removeprefix("www.")
     default_port = {"http": 80, "https": 443}.get(parsed.scheme)
     if not host or default_port is None or parsed.username is not None:
@@ -115,8 +147,9 @@ def canonical_url(u: str) -> str:
         key = unquote_plus(param.partition("=")[0]).lower()
         if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
             query.append(param)
+    path = _remove_dot_segments(parsed.path)
     return parsed._replace(scheme=scheme, netloc=host,
-                           path=_normalize_percent_encoding(parsed.path).rstrip("/"),
+                           path=_normalize_percent_encoding(path).rstrip("/"),
                            query="&".join(query), fragment="").geturl()
 
 

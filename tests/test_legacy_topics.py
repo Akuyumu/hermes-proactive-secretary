@@ -87,31 +87,6 @@ def _pin_goals(store):
             if row["origin"] == "owner" and row["status"] == "active"}
 
 
-def _enable_host_unset(monkeypatch, ctx, host_config):
-    calls = []
-
-    def unset_config(self, key):
-        calls.append(key)
-        path = host_config.get_config_path()
-        raw = host_config.read_user_config_raw(path)
-        segments = key.split(".")
-        for _, _, settings in legacy_topics._host_sections(self, path, raw):
-            target = settings
-            for segment in segments[:-1]:
-                target = target.get(segment) if isinstance(target, dict) else None
-                if target is None:
-                    break
-            else:
-                if isinstance(target, dict) and segments[-1] in target:
-                    del target[segments[-1]]
-                    host_config.atomic_config_replace(path, raw)
-                    return
-        raise AssertionError(f"host unset could not remove {key}")
-
-    monkeypatch.setattr(type(ctx), "unset_config", unset_config, raising=False)
-    return calls
-
-
 def test_flat_list_is_migrated_once_as_pins(store):
     config = {"public_interests": [TOPIC, OTHER_TOPIC]}
     result = legacy_topics.migrate_topics(store, config=config)
@@ -280,16 +255,16 @@ def test_cap_counts_existing_pins_and_reports_overflow(store, monkeypatch):
 
 
 def test_one_word_label_is_pinned_and_survives_cleanup(store, plugin, monkeypatch, host_settings):
-    ctx, _, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
+    ctx, _, _ = host_settings
     ctx.set_config("public_interests", ["astronomy"])
     ctx.set_config("timezone", "UTC")
 
     _run_settings(store, native=ctx)
 
-    assert ctx.get_config("public_interests") is None
+    assert ctx.get_config("public_interests") == ["astronomy"]
     assert ctx.get_config("timezone") == "UTC"
     assert _pin_goals(store) == {"astronomy"}
+    assert [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
     now = store.clock.now()
     selection = leases.LeaseSelection(store, now)
     assert selection.goal_status("Astronomy") is True
@@ -310,36 +285,29 @@ def test_one_word_label_is_pinned_and_survives_cleanup(store, plugin, monkeypatc
     assert leases.LeaseSelection(store, now).pinned_interests == ["observational astronomy"]
 
 
-def test_invalid_label_is_preserved_in_the_journal_before_deletion(store, monkeypatch, host_settings):
-    ctx, _, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
+def test_invalid_label_is_preserved_in_the_journal_and_left_in_place(store, monkeypatch, host_settings):
+    ctx, _, _ = host_settings
     invalid = ["https://example.test/word", "local owner@example.test", "call +65 8123 4567",
                "archive 123456", "first\nsecond", "x" * 121, "!", 42]
     labels = ["planet 9", *invalid]
     ctx.set_config("public_interests", labels)
-    atomic_write = host_config.atomic_config_replace
 
-    def check_journal(candidate, payload, **kwargs):
-        pending, completed = _rows(store)
-        assert json.loads(pending["input_value"]) == labels
-        assert [entry["topic"] for entry in completed["entries"]] == labels
-        assert [entry["disposition"] for entry in completed["entries"]] == [
-            "pinned", *["invalid_label"] * len(invalid),
-        ]
-        return atomic_write(candidate, payload, **kwargs)
-
-    monkeypatch.setattr(host_config, "atomic_config_replace", check_journal)
     _run_settings(store, native=ctx)
 
-    assert ctx.get_config("public_interests") is None
+    assert ctx.get_config("public_interests") == labels
     assert _pin_goals(store) == {"planet 9"}
+    pending, completed = _rows(store)[:2]
+    assert json.loads(pending["input_value"]) == labels
+    assert [entry["topic"] for entry in completed["entries"]] == labels
+    assert [entry["disposition"] for entry in completed["entries"]] == [
+        "pinned", *["invalid_label"] * len(invalid),
+    ]
 
 
 @pytest.mark.parametrize("restart", [False, True])
 def test_changed_value_between_completion_and_cleanup_is_migrated_not_deleted(
         store, monkeypatch, restart, host_settings):
-    ctx, _, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
+    ctx, _, _ = host_settings
     ctx.set_config("public_interests", [TOPIC])
     remove = legacy_topics._remove_settings
 
@@ -358,8 +326,9 @@ def test_changed_value_between_completion_and_cleanup_is_migrated_not_deleted(
             _run_settings(store, native=ctx)
         assert ctx.get_config("public_interests") == [OTHER_TOPIC]
     _run_settings(store, native=ctx)
+    _run_settings(store, native=ctx)
 
-    assert ctx.get_config("public_interests") is None
+    assert ctx.get_config("public_interests") == [OTHER_TOPIC]
     assert ctx.get_config("timezone") == "UTC"
     assert _pin_goals(store) == {TOPIC, OTHER_TOPIC}
     completed = [row for row in _rows(store) if row["outcome"] == "completed"]
@@ -454,19 +423,6 @@ def test_deferral_rows_are_written_once_across_two_loads(store):
 
     assert _journal(store).read_bytes() == before
     assert [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"] == deferred
-
-
-def test_host_locked_unset_is_used_and_read_back(store, monkeypatch, host_settings):
-    ctx, path, host_config = host_settings
-    ctx.set_config("public_interests", [TOPIC])
-    calls = _enable_host_unset(monkeypatch, ctx, host_config)
-
-    _run_settings(store, native=ctx)
-
-    assert calls == ["public_interests"]
-    assert ctx.get_config("public_interests", "missing") == "missing"
-    assert "public_interests" not in path.read_text()
-    assert not [row for row in _rows(store) if row["outcome"] == "cleanup_deferred"]
 
 
 def test_cleanup_defers_when_no_shared_lock_exists(store):
@@ -590,8 +546,7 @@ def test_repeated_runs_remain_idempotent_under_the_new_completion_key(store):
 
 
 def test_crash_after_pinning_before_cleanup_is_recoverable(store, monkeypatch, host_settings):
-    ctx, _, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
+    ctx, _, _ = host_settings
     ctx.set_config("public_interests", [TOPIC, OTHER_TOPIC])
     append = legacy_topics._append
 
@@ -611,9 +566,10 @@ def test_crash_after_pinning_before_cleanup_is_recoverable(store, monkeypatch, h
     before = (store.root / leases.LEASE_FILE).read_bytes()
     _run_settings(store, native=ctx)
 
-    assert ctx.get_config("public_interests") is None
+    assert ctx.get_config("public_interests") == [TOPIC, OTHER_TOPIC]
     assert (store.root / leases.LEASE_FILE).read_bytes() == before
-    assert [entry["disposition"] for entry in _rows(store)[-1]["entries"]] == [
+    completed = [row for row in _rows(store) if row["outcome"] == "completed"]
+    assert [entry["disposition"] for entry in completed[-1]["entries"]] == [
         "already_recorded", "already_recorded",
     ]
 
@@ -651,40 +607,6 @@ def test_precedence_prefers_native_settings_over_policy(store, native):
                if row["outcome"] == "completed" and row["input_source"] == "policy")
     assert row["entries"] == [{"topic": OTHER_TOPIC, "disposition": "shadowed",
                                "provenance": "policy.json", "reason": "shadowed"}]
-
-
-def test_field_is_deleted_only_after_every_entry_is_accounted(store, monkeypatch, host_settings):
-    ctx, _, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
-    labels = [TOPIC, OTHER_TOPIC]
-    ctx.set_config("public_interests", labels)
-    append = legacy_topics._append
-
-    def leave_incomplete_completion(handle, **row):
-        if row["outcome"] == "completed":
-            append(handle, **{**row, "entries": row["entries"][:1]})
-            raise OSError("synthetic incomplete completion")
-        return append(handle, **row)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(legacy_topics, "_append", leave_incomplete_completion)
-        with pytest.raises(OSError, match="synthetic incomplete completion"):
-            _run_settings(store, native=ctx)
-
-    atomic_write = host_config.atomic_config_replace
-
-    def check_completion(candidate, payload, **kwargs):
-        row = _rows(store)[-1]
-        assert row["outcome"] == "completed"
-        assert row["run_id"] != _rows(store)[1]["run_id"]
-        assert [entry["topic"] for entry in row["entries"]] == labels
-        assert all(entry["disposition"] == "already_recorded" for entry in row["entries"])
-        return atomic_write(candidate, payload, **kwargs)
-
-    assert ctx.get_config("public_interests") == labels
-    monkeypatch.setattr(host_config, "atomic_config_replace", check_completion)
-    _run_settings(store, native=ctx)
-    assert ctx.get_config("public_interests") is None
 
 
 def test_explicit_policy_import_uses_journal_without_rewriting_source(plugin, capsys):
@@ -767,38 +689,6 @@ def test_explicitly_cleared_setting_skips_migration_and_preserves_older_values(p
     assert settings == {"public_interests": []}
     assert paths.user_config_path().read_text() == original
     assert not paths.state_dir().exists()
-
-
-def test_real_host_settings_delete_only_the_retired_values(store, monkeypatch, host_settings):
-    ctx, path, host_config = host_settings
-    _enable_host_unset(monkeypatch, ctx, host_config)
-    path.write_text(
-        "plugins:\n  entries:\n"
-        f"    {ctx.plugin_id}:\n"
-        "      settings:\n"
-        "        timezone: UTC  # keep this comment\n"
-        f"        public_interests: [{TOPIC}]\n"
-        "        user_config:\n"
-        f"          public_interests: [{OTHER_TOPIC}]\n"
-        "          notification:\n"
-        "            daily_normal_cap: 5\n"
-        "    sibling-plugin:\n"
-        "      settings:\n"
-        "        enabled: true\n"
-    )
-    assert ctx.get_config("public_interests") == [TOPIC]
-
-    _run_settings(store, native=ctx)
-
-    assert ctx.get_config("public_interests", "missing") == "missing"
-    assert ctx.get_config("user_config") == {"notification": {"daily_normal_cap": 5}}
-    assert ctx.get_config("timezone") == "UTC"
-    config = host_config.read_user_config_raw(path)
-    assert config["plugins"]["entries"]["sibling-plugin"] == {"settings": {"enabled": True}}
-    assert "# keep this comment" in path.read_text()
-    assert "public_interests" not in path.read_text()
-    assert _pin_goals(store) == {TOPIC}
-    assert _rows(store)[-1]["entries"][0]["disposition"] == "shadowed"
 
 
 def test_startup_imports_file_topics_and_status_only_reads(plugin, monkeypatch, capsys):

@@ -75,6 +75,18 @@ def test_extract_target_with_encoded_unreserved_character_excludes_its_plain_sel
     assert env.calls == []
 
 
+@pytest.mark.parametrize("target", [
+    "https://%77ind.example/forecast.xml",
+    "https://wind.example/%2e/forecast.xml",
+])
+def test_extract_target_with_encoded_host_or_dot_segment_excludes_the_plain_self_link(env, target):
+    receipt = _extract_receipt(env, [target], [{
+        "url": target, "content": f"[Wind forecast]({URL})",
+    }])
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
+
 def test_search_result_row_matching_its_requested_url_in_encoded_form_is_not_eligible(env):
     encoded = "https://wind.example/%66orecast.xml"
     transformed = env.hooks["transform_tool_result"](
@@ -84,6 +96,21 @@ def test_search_result_row_matching_its_requested_url_in_encoded_form_is_not_eli
     assert search.journaled_read(env.store, receipt)[0] == {}
     _assert_ineligible(env.adopt(receipt), "not independently found")
     assert env.calls == []
+
+
+@pytest.mark.parametrize("encoded", [
+    "https://%77ind.example/forecast.xml",
+    "https://wind.example/%2e/forecast.xml",
+])
+def test_search_result_matching_requested_url_in_encoded_host_or_dot_segment_is_not_eligible(env, encoded):
+    transformed = env.hooks["transform_tool_result"](
+        tool_name="web_search", args={"query": GOAL}, status="ok",
+        result={"success": True, "url": URL, "data": {"web": [{"url": encoded}]}})
+    receipt = json.loads(transformed)["evidence_receipt"]
+    assert search.journaled_read(env.store, receipt)[0] == {}
+    _assert_ineligible(env.adopt(receipt), "not independently found")
+    assert env.calls == []
+
 
 
 @pytest.mark.parametrize("variant", [

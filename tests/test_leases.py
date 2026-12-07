@@ -378,6 +378,36 @@ def test_canonical_owner_keep_reuses_legacy_pin_id(store):
     assert set(leases.lease_state(store)["leases"]) == {kept["id"]}
 
 
+def test_pre_upgrade_id_is_never_reused_for_a_different_goal(store):
+    sharp = leases.record_owner_interest(
+        store, goal="Learning C#", reference="owner:csharp")[0]
+    old_id = leases._identity("Learning C", leases._OWNER_SOURCE)
+    data = json.loads(_path(store).read_text())
+    data["leases"][old_id] = {**data["leases"].pop(sharp["id"]), "id": old_id}
+    data["observations"][old_id] = data["observations"].pop(sharp["id"])
+    store.save(leases.LEASE_FILE, data)
+    sharp = data["leases"][old_id]
+    sharp_observations = data["observations"][old_id]
+
+    plain = leases.record_owner_interest(
+        store, goal="Learning C", reference="owner:plain")[0]
+
+    assert plain["id"] != old_id
+    assert plain["goal"] == "Learning C"
+    current = leases.lease_state(store)["leases"]
+    assert current[old_id] == sharp
+    assert current[plain["id"]] == plain
+    assert json.loads(_path(store).read_text())["observations"][old_id] == sharp_observations
+    assert set(json.loads(_path(store).read_text())["observations"][plain["id"]]) == {
+        plain["evidence"]["ref"],
+    }
+    again = leases.record_owner_interest(
+        store, goal="Learning C", reference="owner:plain-again")
+    assert again == []
+    assert set(leases.lease_state(store)["leases"]) == {old_id, plain["id"]}
+
+
+
 def test_stored_goal_contains_no_private_identifiers(store):
     with pytest.raises(ValueError, match="not_public_text"):
         leases.upsert_lease(store, **_request(
