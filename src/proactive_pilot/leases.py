@@ -191,13 +191,13 @@ def public_lease_text(text, *, private_context=None, min_words=2):
     return _public_text(without_numbers, private_context=private_context, min_words=min_words)
 
 
-def canonical_interest_label(text: str) -> str:
-    """Return the comparison key for an interest label.
+def interest_identity(text: str) -> str:
+    """Return the lossless identity of an interest label.
 
-    Only canonical composition is applied; compatibility characters keep their
-    content. Meaning-bearing punctuation (``#``, ``+``, ``&``, internal
-    ``-``/``_`` and a dot before a word character, as in ``node.js`` or
-    ``.NET``) is kept. Only enclosing quotes and sentence-level trailing
+    Only canonical composition is applied; case and compatibility characters
+    keep their content. Meaning-bearing punctuation (``#``, ``+``, ``&``,
+    internal ``-``/``_`` and a dot before a word character, as in ``node.js``
+    or ``.NET``) is kept. Only enclosing quotes and sentence-level trailing
     punctuation are removed.
     """
     label = normalize("NFC", text).strip()
@@ -208,16 +208,26 @@ def canonical_interest_label(text: str) -> str:
         if trimmed == label:
             break
         label = trimmed
-    return " ".join(label.split()).casefold()
+    return " ".join(label.split())
+
+
+def interest_alias(text: str) -> str:
+    """Return the case-only lookup alias for an interest label.
+
+    ``lower`` does not fold content characters: ``Maße`` and ``Masse`` keep
+    distinct aliases, as do a ligature and its plain expansion.
+    """
+    return interest_identity(text).lower()
+
+
+def canonical_interest_label(text: str) -> str:
+    """Backward-compatible name for the case-only lookup alias."""
+    return interest_alias(text)
 
 
 def canonical_interest_variant(text: str) -> str:
-    """Return a key that differs from the spoken label only by trailing punctuation.
-
-    Internal punctuation is part of the identity and is never replaced or
-    rewritten.
-    """
-    return canonical_interest_label(text)
+    """Backward-compatible name for the case-only lookup alias."""
+    return interest_alias(text)
 
 
 def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> str:
@@ -242,7 +252,7 @@ def owner_interest_label(raw: str, *, private_context=None, max_chars=120) -> st
 
 
 def _identity_tuple(goal, source):
-    return (canonical_interest_label(goal), source["kind"], source["url"])
+    return (interest_identity(goal), source["kind"], source["url"])
 
 
 def _identity(goal, source):
@@ -269,9 +279,9 @@ def _new_identity(data, goal, source):
     raise LeaseError("lease identity collision")
 
 
-def _matching_leases(records, goal, *, key=canonical_interest_label):
+def _matching_leases(records, goal, *, key=interest_identity):
     wanted = key(goal)
-    return [row for row in records if canonical_interest_label(row["goal"]) == wanted]
+    return [row for row in records if key(row["goal"]) == wanted]
 
 
 def _unique_match(matches):
@@ -283,13 +293,13 @@ def _unique_match(matches):
 
 
 def resolve_interest_label_match(records, goal):
-    """Resolve one lease exactly, then by a single owner-added label variant."""
+    """Resolve one lease by exact identity, then by a unique case alias."""
     records = list(records)
     exact = _matching_leases(records, goal)
     if exact:
         return _unique_match(exact), "exact"
-    variant = _matching_leases(records, goal, key=canonical_interest_variant)
-    return _unique_match(variant), "label_variant"
+    alias = _matching_leases(records, goal, key=interest_alias)
+    return _unique_match(alias), "alias"
 
 
 def resolve_interest_label(records, goal):
@@ -297,20 +307,18 @@ def resolve_interest_label(records, goal):
     return resolve_interest_label_match(records, goal)[0]
 
 
-def _source_lease(data, goal, source, *, variant=False):
+def _source_lease(data, goal, source):
     # Existing rows can have IDs made from pre-canonical labels.
     records = [row for row in data["leases"].values() if row["source"] == source]
     try:
-        if variant:
-            return resolve_interest_label_match(records, goal)[0]
-        return _unique_match(_matching_leases(records, goal))
+        return resolve_interest_label_match(records, goal)[0]
     except LeaseNotFound:
         return None
 
 
 def _withdrawal_keys(data, goal):
-    key = canonical_interest_label(goal)
-    return [saved for saved in data["withdrawals"] if canonical_interest_label(saved) == key]
+    key = interest_alias(goal)
+    return [saved for saved in data["withdrawals"] if interest_alias(saved) == key]
 
 
 def _source(value):
@@ -752,12 +760,7 @@ class LeaseSelection:
 
 def _pin_goal(data, *, goal, reference, now, refresh=False, judgement="owner statement",
               only_new=False, pin_cap=None):
-    prior = _source_lease(data, goal, _OWNER_SOURCE, variant=True)
-    if (prior is not None
-            and canonical_interest_label(prior["goal"]) != canonical_interest_label(goal)):
-        # A variant is only a way to address an existing pin; creation uses
-        # the exact identity, so ``.NET`` and ``NET`` remain distinct pins.
-        prior = None
+    prior = _source_lease(data, goal, _OWNER_SOURCE)
     withdrawals = _withdrawal_keys(data, goal)
     if only_new and (prior is not None or withdrawals):
         return None
@@ -796,7 +799,7 @@ def demote_pin(store, *, goal, reference, now=None) -> dict:
     now = _now(store, now)
     reference = _token(reference)
     with _writer(store) as (directory, data):
-        prior = _source_lease(data, goal, _OWNER_SOURCE, variant=True)
+        prior = _source_lease(data, goal, _OWNER_SOURCE)
         if prior and prior.get("demoted_by") == reference:
             return prior
         if not prior or prior["origin"] != "owner" or not _active(prior, now):
@@ -860,7 +863,11 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
     with _writer(store) as (directory, data):
         if require_existing:
             # A named owner correction targets the pin and carries over to its linked sources.
-            if not (withdraw and _source_lease(data, goal, _OWNER_SOURCE)):
+            if withdraw:
+                pin = _source_lease(data, goal, _OWNER_SOURCE)
+                goal = pin["goal"] if pin is not None else resolve_interest_label(
+                    data["leases"].values(), goal)["goal"]
+            else:
                 target = resolve_interest_label(data["leases"].values(), goal)
                 goal = target["goal"]
         elif not withdraw:
@@ -871,7 +878,7 @@ def record_owner_interest(store, *, goal, reference, withdraw=False, replacement
             matches = _matching_leases(data["leases"].values(), goal)
             if not matches or _withdrawal_keys(data, goal):
                 return []
-            data["withdrawals"][canonical_interest_label(goal)] = now.isoformat()
+            data["withdrawals"][interest_identity(goal)] = now.isoformat()
             for record in matches:
                 record.update(status="lapsed", lapse_reason="owner_correction")
                 if record["origin"] == "owner":

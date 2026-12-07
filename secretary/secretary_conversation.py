@@ -526,7 +526,7 @@ def _owner_interest_turn(platform: Any, user_message: Any, *, chat_type: str, is
                               withdraw=withdraw, require_existing=withdraw, replacement=replacement)
     except (LeaseAmbiguous, LeaseNotFound) as exc:
         return str(exc)
-    return "label_variant" if matched_by == "label_variant" else None
+    return "alias" if matched_by == "alias" else None
 
 
 def _previous_human_turn_at(history: Any) -> float | None:
@@ -562,8 +562,8 @@ def make_pre_llm_hook(ctx: Any, service: OnboardingService | None = None):
             )
         except Exception as exc:  # noqa: BLE001 - keep the existing conversation flow
             _LOG.error("Could not record owner interest (%s)", type(exc).__name__)
-        if interest_result == "label_variant":
-            interest_guidance = "Interest change matched by label variant."
+        if interest_result == "alias":
+            interest_guidance = "Interest change matched by case only (alias)."
         else:
             interest_guidance = (f"Interest change refused ({interest_result})."
                                  if interest_result else None)

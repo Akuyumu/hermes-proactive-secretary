@@ -398,8 +398,8 @@ def _pin_topic(store, topic, seen, *, now):
     except leases.LeaseAmbiguous:
         return "already_recorded", "interest_ambiguous", None
     if pins:
-        return "pinned", "label_variant" if matched_by == "label_variant" else None, goal
-    return ("already_recorded", "label_variant" if matched_by == "label_variant"
+        return "pinned", "alias" if matched_by == "alias" else None, goal
+    return ("already_recorded", "alias" if matched_by == "alias"
             else "already_recorded", None)
 
 

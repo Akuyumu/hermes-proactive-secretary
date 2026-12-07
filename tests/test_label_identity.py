@@ -10,11 +10,15 @@ from proactive_pilot.discovery_search import SearchInputError, prepare_query
 from secretary.secretary_conversation import make_pre_llm_hook
 
 
-def test_canonical_label_keeps_numbers_and_words():
-    canonical = leases.canonical_interest_label
-    assert canonical('  “Apollo　11  News!”  ') == "apollo 11 news"
-    assert canonical("'Straße \t 9 updates'.") == "strasse 9 updates"
-    assert canonical("Apollo 11 news") != canonical("Apollo news")
+def test_interest_identity_keeps_numbers_words_and_case():
+    identity = leases.interest_identity
+    alias = leases.interest_alias
+    assert identity('  “Apollo　11  News!”  ') == "Apollo 11 News"
+    assert alias('  “Apollo　11  News!”  ') == "apollo 11 news"
+    assert identity("'Straße \t 9 updates'.") == "Straße 9 updates"
+    assert alias("'Straße \t 9 updates'.") == "straße 9 updates"
+    assert alias("Straße 9 updates") != alias("Strasse 9 updates")
+    assert identity("Apollo 11 news") != identity("Apollo news")
 
 
 def test_stop_watching_the_right_pin_of_two_similar_labels(foreground):
@@ -87,7 +91,7 @@ def test_ambiguous_target_refuses_and_mutates_nothing(foreground):
     store, ctx, call = foreground
     pin = _pin(store, "Apollo 11 news")
     data = store.load(leases.LEASE_FILE, {}, strict=True)
-    duplicate = {**pin, "id": "lease_old", "goal": "“Apollo 11 News”."}
+    duplicate = {**pin, "id": "lease_old", "goal": "“Apollo 11 news”."}
     data["leases"][duplicate["id"]] = duplicate
     store.save(leases.LEASE_FILE, data)
     before = (store.root / leases.LEASE_FILE).read_bytes()
@@ -236,6 +240,45 @@ def test_internal_punctuation_is_never_a_label_variant(foreground):
     assert result["error"] == "interest_not_found"
     assert (store.root / leases.LEASE_FILE).read_bytes() == before
     assert leases.lease_state(store)["leases"][stored["id"]] == stored
+
+
+def test_content_folding_never_matches_an_interest(foreground):
+    store, ctx, call = foreground
+    sharp = _pin(store, "Learning Maße")
+    ligature = _pin(store, "Learning ﬁle")
+    before = (store.root / leases.LEASE_FILE).read_bytes()
+
+    assert leases.interest_identity("Learning Maße") == "Learning Maße"
+    assert leases.interest_identity("Learning ﬁle") == "Learning ﬁle"
+    assert leases.interest_alias("Learning Maße") != leases.interest_alias("Learning Masse")
+    assert leases.interest_alias("Learning ﬁle") != leases.interest_alias("Learning file")
+
+    assert call("I don't want to see Learning Masse.", interest="Learning Masse",
+                turn_id="folding-masse")["error"] == "interest_not_found"
+    assert call("I don't want to see Learning file.", interest="Learning file",
+                turn_id="folding-ligature")["error"] == "interest_not_found"
+    hook = make_pre_llm_hook(ctx)
+    result = hook(platform="cli", user_message="Stop watching Learning Masse.",
+                  session_id=SESSION, turn_id="stop-masse")
+    assert "interest_not_found" in result["context"]
+    assert (store.root / leases.LEASE_FILE).read_bytes() == before
+    rows = leases.lease_state(store)["leases"]
+    assert rows[sharp["id"]] == sharp
+    assert rows[ligature["id"]] == ligature
+
+
+def test_case_only_target_matches_by_alias_and_is_labelled(foreground):
+    store, _, call = foreground
+    pin = _pin(store, "Learning NET")
+
+    result = call("I don't want to see learning NET.", interest="learning NET",
+                  turn_id="case-only")
+
+    assert result["lease_ids"] == [pin["id"]]
+    assert result["match"] == result["matched_by"] == "alias"
+    row = leases.lease_state(store)["leases"][pin["id"]]
+    assert row["goal"] == "Learning NET"
+    assert row["origin"] == "inferred"
 
 
 def test_nfc_keeps_compatibility_content_distinct(foreground):

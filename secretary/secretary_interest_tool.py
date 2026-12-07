@@ -238,11 +238,8 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
             goal = _resolve_notice(ctx, store, turn, body.get("notice_reference"), state["leases"].values(), now)
             revision = state["revision"]
         else:
-            spoken_key = leases.canonical_interest_label(spoken_goal)
-            interest_key = leases.canonical_interest_label(interest)
-            if spoken_key != interest_key and not (
-                    leases.canonical_interest_variant(spoken_goal) == interest_key
-                    or leases.canonical_interest_variant(interest) == spoken_key):
+            if (leases.interest_identity(spoken_goal) != leases.interest_identity(interest)
+                    and leases.interest_alias(spoken_goal) != leases.interest_alias(interest)):
                 return _refused("interest_not_found")
             goal = spoken_goal
         _, matched_by = leases.resolve_interest_label_match(
@@ -279,9 +276,8 @@ def _apply(ctx, body, *, session_id, turn_id, turn_origin):
         return _refused("lease_store_unavailable")
     result = {"ok": True, "status": "kept" if action == "keep" else "dismissed",
               "lease_ids": [record["id"] for record in changed]}
-    if matched_by == "label_variant":
-        result.update({"match": "label_variant", "matched": "label_variant",
-                       "matched_by": "label_variant"})
+    if matched_by == "alias":
+        result.update({"match": "alias", "matched": "alias", "matched_by": "alias"})
     return result
 
 

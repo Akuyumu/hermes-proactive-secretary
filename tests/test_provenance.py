@@ -128,15 +128,50 @@ def test_search_result_matching_requested_url_in_encoded_host_or_dot_segment_is_
 
 
 
+def test_bare_host_receipt_does_not_grant_its_www_host(env):
+    receipt = search_hit(env.store, "https://wind.example/forecast.xml")
+    result = env.adopt(receipt, "https://www.wind.example/forecast.xml")
+
+    assert result["ok"] is False
+    assert result["status"] == "evidence_unknown"
+    assert env.calls == []
+    assert leases.lease_state(env.store)["leases"] == {}
+
+
+def test_iri_target_denies_its_percent_encoded_self_link(env):
+    iri = "https://bücher.example/straße"
+    encoded = "https://b%C3%BCcher.example/stra%C3%9Fe"
+    receipt = _extract_receipt(env, [iri], [{
+        "url": encoded, "content": f"[Bulletin]({encoded})",
+    }])
+
+    assert search.echo_key(iri) == search.echo_key(encoded)
+    _assert_ineligible(env.adopt(receipt, iri), "not independently found")
+    assert env.calls == []
+    assert leases.lease_state(env.store)["leases"] == {}
+
+
 @pytest.mark.parametrize("variant", [
     "HTTPS://WWW.WIND.example:443/forecast.xml/?utm_source=portal&FBCLID=1&gclid=2&ref=3&format=atom#top",
     "HTTP://wind.example:80/forecast.xml/?format=atom",
     "https://wind.example/forecast.xml?format=atom&utm_MEDIUM=email",
 ])
-def test_canonical_url_normalises_the_documented_variants(variant):
-    assert search.canonical_url(variant) == f"{URL}?format=atom"
-    assert search.canonical_url("HTTPS://Wind.example:8443/Forecast?format=atom&part=1&part=2") == (
-        "https://wind.example:8443/Forecast?format=atom&part=1&part=2")
+def test_echo_key_normalises_self_link_variants(variant):
+    assert search.echo_key(variant) == f"{URL}?format=atom"
+    assert search.echo_key("HTTPS://Wind.example:8443/Forecast?format=atom&part=1&part=2") == (
+        "https://wind.example:8443/forecast?format=atom&part=1&part=2")
+
+
+def test_resource_key_keeps_host_and_path_identity_strict():
+    bare = "https://wind.example/forecast.xml"
+    assert search.resource_key(bare) != search.resource_key(
+        "https://www.wind.example/forecast.xml")
+    assert search.resource_key(bare) != search.resource_key(
+        "https://wind.example/Forecast.xml")
+    assert search.resource_key(bare) != search.resource_key(
+        "https://wind.example/forecast.xml/")
+    assert search.resource_key(bare) != search.resource_key(
+        "https://wind.example/other.xml")
 
 
 def test_link_found_inside_fetched_content_is_adoptable(env):
@@ -185,7 +220,7 @@ def test_search_receipt_never_certifies_its_own_query_url(env, shape):
         tool_name="web_search", args={"query": query}, status="ok", result=body)
     receipt = json.loads(transformed)["evidence_receipt"]
     refs, excluded = search.journaled_read(env.store, receipt)
-    assert excluded == set(search.receipt_urls([URL]))
+    assert excluded == set(search.receipt_urls([URL], for_exclusion=True))
     _assert_ineligible(env.adopt(receipt), "not independently found")
     assert env.calls == []
     if shape == "top_level_only":

@@ -9,7 +9,8 @@ import re
 import stat
 from collections import deque
 from datetime import datetime
-from urllib.parse import unquote_plus, urlsplit
+from unicodedata import normalize
+from urllib.parse import unquote, unquote_plus, urlsplit
 from uuid import uuid4
 
 from .discovery import DiscoveryRejected, vet_discovered_url
@@ -126,44 +127,104 @@ def _remove_dot_segments(path: str) -> str:
     return output
 
 
-def canonical_url(u: str) -> str:
-    """Normalize URL variants for provenance exclusions."""
-    if not isinstance(u, str) or any(char.isspace() for char in u):
+def _canonical_url(url: str, *, echo: bool) -> str:
+    """Normalize one URL for the requested relation."""
+    if not isinstance(url, str) or any(char.isspace() for char in url):
         raise ValueError("expected a web URL")
-    parsed = urlsplit(_normalize_percent_encoding(u))
-    host = canonical_host(parsed.hostname).removeprefix("www.")
+    parsed = urlsplit(url)
+    host_text = parsed.hostname or ""
+    try:
+        if echo:
+            host_text = unquote(host_text, encoding="utf-8", errors="strict")
+        else:
+            host_text = _normalize_percent_encoding(host_text)
+    except UnicodeError as exc:
+        raise ValueError("expected a web URL") from exc
+    host = canonical_host(host_text)
+    if echo:
+        host = host.removeprefix("www.")
     default_port = {"http": 80, "https": 443}.get(parsed.scheme)
     if not host or default_port is None or parsed.username is not None:
         raise ValueError("expected a web URL")
+    if echo:
+        try:
+            host = normalize("NFC", host)
+            if not host.isascii():
+                host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("expected a web URL") from exc
     if ":" in host:
         host = f"[{host}]"
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("expected a web URL") from exc
     scheme = "https"
     if port is not None and port != default_port:
         host = f"{host}:{port}"
         scheme = parsed.scheme
-    query = []
-    for param in _normalize_percent_encoding(parsed.query).split("&"):
+    try:
+        if echo:
+            query = unquote(parsed.query, encoding="utf-8", errors="strict")
+        else:
+            query = _normalize_percent_encoding(parsed.query)
+    except UnicodeError as exc:
+        raise ValueError("expected a web URL") from exc
+    params = []
+    for param in query.split("&"):
         key = unquote_plus(param.partition("=")[0]).lower()
         if not key.startswith("utm_") and key not in {"utm", "fbclid", "gclid", "ref"}:
-            query.append(param)
-    path = _remove_dot_segments(parsed.path)
-    return parsed._replace(scheme=scheme, netloc=host,
-                           path=_normalize_percent_encoding(path).rstrip("/"),
-                           query="&".join(query), fragment="").geturl()
+            params.append(param)
+    try:
+        if echo:
+            path = unquote(parsed.path, encoding="utf-8", errors="strict")
+            path = normalize("NFC", path).lower()
+        else:
+            path = _normalize_percent_encoding(parsed.path)
+    except UnicodeError as exc:
+        raise ValueError("expected a web URL") from exc
+    path = _remove_dot_segments(path)
+    if echo:
+        path = path.rstrip("/")
+    return parsed._replace(scheme=scheme, netloc=host, path=path,
+                           query="&".join(params), fragment="").geturl()
+
+
+def resource_key(url: str) -> str:
+    """Return the strict identity used to GRANT discovery evidence."""
+    return _canonical_url(url, echo=False)
+
+
+def echo_key(url: str) -> str:
+    """Return the conservative equivalence used to DENY self-links."""
+    return _canonical_url(url, echo=True)
+
+
+def resource_key_ref(url: str) -> str:
+    return hashlib.sha256(resource_key(url).encode()).hexdigest()
+
+
+def echo_key_ref(url: str) -> str:
+    return hashlib.sha256(echo_key(url).encode()).hexdigest()
+
+
+def canonical_url(url: str) -> str:
+    """Backward-compatible alias for the strict resource relation."""
+    return resource_key(url)
 
 
 def canonical_url_ref(url: str) -> str:
-    """Return the provenance digest for a URL under one canonical function."""
-    return hashlib.sha256(canonical_url(url).encode()).hexdigest()
+    """Backward-compatible alias for the strict resource digest."""
+    return resource_key_ref(url)
 
 
 def receipt_urls(urls, *, for_exclusion: bool = False) -> list[str]:
     """Bind a read to its public URLs without saving the result payload."""
+    key_ref = echo_key_ref if for_exclusion else resource_key_ref
     refs = set()
     for url in urls:
         try:
-            refs.add(canonical_url_ref(url))
+            refs.add(key_ref(url))
         except ValueError:
             continue
     return sorted(refs)
@@ -177,7 +238,7 @@ def _target_url_refs(urls) -> set[str]:
             continue
         if not isinstance(url, str):
             raise ValueError("expected a web URL")
-        refs.add(canonical_url_ref(url))
+        refs.add(echo_key_ref(url))
     return refs
 
 
@@ -264,10 +325,11 @@ def record_public_read(store, *, route: str, urls, provenance: str, fetch_target
     refs = {}
     for url in urls:
         try:
-            ref = canonical_url_ref(url)
+            ref = resource_key_ref(url)
+            echo = echo_key_ref(url)
         except ValueError:
             continue
-        if ref not in targets:
+        if echo not in targets:
             refs[ref] = provenance
     if not refs and not targets:
         return None

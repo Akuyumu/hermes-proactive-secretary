@@ -17,10 +17,11 @@ from proactive_pilot.discovery_search import (
     LEASED_READ,
     SEARCH_RESULT,
     SearchInputError,
-    canonical_url_ref,
+    echo_key_ref,
     journaled_read,
     receipt_urls,
     record_public_read,
+    resource_key_ref,
 )
 from proactive_pilot.policy import load_policy
 from proactive_pilot.state import StateStore
@@ -120,12 +121,13 @@ def _dispatch(args, ctx, *, session_id):
     except discovery.DiscoveryRejected:
         return _refused("url_rejected")
     try:
-        ref = canonical_url_ref(url)
+        ref = resource_key_ref(url)
+        echo = echo_key_ref(url)
     except ValueError:
         return _refused("url_rejected")
     read_sources = {source for _, source, urls in cached_reads if ref in receipt_urls(urls)}
     provenance = LEASED_READ if read_sources else refs.get(ref)
-    if (ref in excluded or excluded.intersection(receipt_urls([url], for_exclusion=True))
+    if (echo in excluded or ref in excluded
             or (provenance is not None and provenance not in _ELIGIBLE_PROVENANCE)):
         return _refused("provenance_not_eligible", message=(
             "This URL was not independently found. "
@@ -254,7 +256,7 @@ def _public_read_result(ctx, *, tool_name, result, status, args=None, **_kwargs)
             if isinstance(query, str) and query.strip():
                 requested = query.strip()
                 try:
-                    canonical_url_ref(requested)
+                    echo_key_ref(requested)
                 except ValueError:
                     if "://" in requested or requested.startswith("//"):
                         targets.append(requested)
