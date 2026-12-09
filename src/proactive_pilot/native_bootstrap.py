@@ -1,7 +1,7 @@
 """Bounded native MCP initialization; no client, grant changes or home pinning.
 
 All returned data is projected onto booleans, fixed enums, names and scope hashes.
-Private ledgers are read only to verify the exact key used by native call_mcp.
+The public MCP readiness API is read to verify what native call_mcp can dispatch.
 No transport/tool call is made except the supported discovery entry point.
 """
 from __future__ import annotations
@@ -45,6 +45,27 @@ def quiet_host():
         logging.disable(previous)
 
 
+def _registry_scope(discovery, ready, awaiting):
+    """Stable identity of the registry scope a snapshot describes.
+
+    Readiness lists change during a discovery pass (a lazily registered server
+    becomes live), so they cannot serve as the scope key; the host's registry
+    scope can. Without that accessor, hash the union of the readiness lists,
+    which a lazy-to-live transition leaves unchanged.
+    """
+    accessor = getattr(getattr(discovery, "_models", None), "_mcp_registry_scope", None)
+    if callable(accessor):
+        try:
+            return accessor()
+        except Exception:
+            pass
+    try:
+        not_connected = discovery.mcp_servers_not_connected()
+    except Exception:
+        not_connected = []
+    return sorted(set(ready) | set(awaiting) | set(not_connected or []))
+
+
 def runtime_snapshot(server):
     from tools import mcp_tool_discovery as discovery
     result = {"status": "unknown", "ledger_available": False,
@@ -58,25 +79,41 @@ def runtime_snapshot(server):
                     result["status"] = status
     except Exception:
         pass
-    try:
-        core = discovery._core
-        key = discovery._resolve_server_key(server)
-        with core._lock:
-            live = core._servers.get(key)
-            lazy = key in core._lazy_server_configs
+    result["connect_error_present"] = result["status"] == "failed"
+    if callable(getattr(discovery, "mcp_servers_ready", None)):
+        try:
+            ready = discovery.mcp_servers_ready()
+            awaiting = discovery.mcp_servers_awaiting_connect()
+            reconnecting = discovery.mcp_server_reconnecting(server)
             result.update({
                 "ledger_available": True,
-                "scope_hash": _hash(core._mcp_registry_scope()),
-                "resolved_key_hash": _hash(key),
-                "registered_key_hashes": sorted(_hash(k) for k in core._servers
-                                                if discovery._key_name(k) == server),
-                "dispatchable": bool(lazy or (live is not None and live.session is not None)),
-                "connecting": key in core._server_connecting,
-                "connect_error_present": key in core._server_connect_errors,
-                "cooldown_active": bool(discovery._connect_cooldown_active(server)),
+                "scope_hash": _hash(_registry_scope(discovery, ready, awaiting)),
+                "dispatchable": server in ready,
+                "connecting": server in awaiting or bool(reconnecting),
             })
+        except Exception:
+            # A host revision without the readiness API cannot be certified by status alone.
+            pass
+    else:
+        # Compatibility for pre-v1.0.0 hosts/stubs that still expose the old ledger.
+        try:
+            core = getattr(discovery, "_core", None)
+            if core is not None and isinstance(getattr(core, "_servers", None), dict):
+                key = discovery._resolve_server_key(server)
+                with core._lock:
+                    live = core._servers.get(key)
+                    lazy = key in core._lazy_server_configs
+                    result.update({
+                        "ledger_available": True,
+                        "scope_hash": _hash(core._mcp_registry_scope()),
+                        "dispatchable": bool(lazy or (live is not None and live.session is not None)),
+                        "connecting": key in core._server_connecting,
+                    })
+        except Exception:
+            pass
+    try:
+        result["cooldown_active"] = bool(discovery._connect_cooldown_active(server))
     except Exception:
-        # A host revision without this ledger cannot be certified by status alone.
         pass
     try:
         from hermes_constants import process_hermes_home_is_pinned
